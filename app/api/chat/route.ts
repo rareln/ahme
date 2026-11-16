@@ -12,13 +12,13 @@ function log(msg: string) {
 
 export async function POST(req: NextRequest) {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 120000); // 画像処理は2分
+    const timeoutId = setTimeout(() => controller.abort(), 300000); // 5分に延長
 
     try {
         const body = await req.json();
-        const { messages, model, stream = true, images } = body;
+        const { messages, model, stream = true, images, think = false, options = {} } = body;
 
-        log(`[Chat API] Model: ${model}, Stream: ${stream}, Messages: ${messages.length}, Images: ${images?.length || 0}`);
+        log(`[Chat API] Model: ${model}, Stream: ${stream}, Think: ${think}, Messages: ${messages.length}, Images: ${images?.length || 0}`);
 
         let targetUrl = `${OLLAMA_URL}/api/chat`;
         const headers: Record<string, string> = {
@@ -30,13 +30,9 @@ export async function POST(req: NextRequest) {
             headers["Authorization"] = `Bearer ${API_KEY}`;
         }
 
-        // ── メッセージ配列を構築 ──
-        // images がある場合、最後の user メッセージに images フィールドを付与
-        // Ollama API 仕様: messages[n].images = ["base64string", ...]
         let ollamaMessages = [...messages];
 
         if (images && Array.isArray(images) && images.length > 0) {
-            // Base64 文字列のクリーンアップ（data: プレフィックスを確実に除去）
             const cleanImages = images.map((img: string) => {
                 if (typeof img === "string" && img.startsWith("data:")) {
                     return img.split(",").slice(1).join(",");
@@ -44,7 +40,6 @@ export async function POST(req: NextRequest) {
                 return img;
             });
 
-            // 最後の user メッセージを探して images を付与
             for (let i = ollamaMessages.length - 1; i >= 0; i--) {
                 if (ollamaMessages[i].role === "user") {
                     ollamaMessages[i] = { ...ollamaMessages[i], images: cleanImages };
@@ -52,25 +47,21 @@ export async function POST(req: NextRequest) {
                     break;
                 }
             }
-
-            // デバッグログ: 最後のメッセージの構造を出力
-            const lastMsg = ollamaMessages[ollamaMessages.length - 1];
-            log(`[Chat API] Last message structure: role=${lastMsg.role}, has_images=${!!lastMsg.images}, images_count=${lastMsg.images?.length || 0}`);
-            if (lastMsg.images) {
-                lastMsg.images.forEach((img: string, idx: number) => {
-                    log(`[Chat API] Image[${idx}]: length=${img.length}, first50="${img.substring(0, 50)}"`);
-                });
-            }
         }
 
-        // ── Ollama に送信するペイロード ──
-        const ollamaPayload = {
+        // Ollama に送信するペイロード（思考制御・最大トークン拡張を付与）
+        const ollamaPayload: Record<string, any> = {
             model,
             messages: ollamaMessages,
             stream,
+            think: stream ? think : false, // 非ストリーミング（タイトル生成・補完）は常に思考オフで即答
+            options: {
+                num_predict: 8192, // 途中で切れないよう最大出力トークンを拡張
+                ...options,
+            },
         };
 
-        log(`[Chat API] Sending to ${targetUrl}, payload keys: ${Object.keys(ollamaPayload)}`);
+        log(`[Chat API] Sending to ${targetUrl}`);
 
         const response = await fetch(targetUrl, {
             method: "POST",
@@ -103,23 +94,30 @@ export async function POST(req: NextRequest) {
                         return;
                     }
 
+                    let buffer = ""; // パケット分断によるJSONパース失敗・文字欠落を防ぐバッファ
+                    let firstChunk = true;
+                    let fullResponse = "";
+
                     try {
-                        let firstChunk = true;
-                        let fullResponse = "";
                         while (true) {
                             const { done, value } = await reader.read();
                             if (done) break;
 
-                            const chunk = decoder.decode(value, { stream: true });
-                            const lines = chunk.split("\n").filter(line => line.trim());
+                            buffer += decoder.decode(value, { stream: true });
+                            const lines = buffer.split("\n");
+                            // 最後の不完全な行は次回チャンクと結合するためバッファに残す
+                            buffer = lines.pop() ?? "";
 
                             for (const line of lines) {
+                                const trimmed = line.trim();
+                                if (!trimmed) continue;
+
                                 try {
-                                    const data = JSON.parse(line);
+                                    const data = JSON.parse(trimmed);
 
                                     if (data.error) {
                                         log(`[Chat API] Ollama error in stream: ${data.error}`);
-                                        streamController.enqueue(encoder.encode(`\n\n⚠️ Ollama Error: ${data.error}`));
+                                        streamController.enqueue(encoder.encode(`\n\n⚠ Ollama Error: ${data.error}`));
                                         break;
                                     }
 
@@ -140,12 +138,25 @@ export async function POST(req: NextRequest) {
                                     }
 
                                     if (data.done) {
-                                        log(`[Chat API] Response complete (${fullResponse.length} chars): ${fullResponse.substring(0, 300)}`);
-                                        break;
+                                        log(`[Chat API] Response complete (${fullResponse.length} chars)`);
                                     }
                                 } catch (e) {
-                                    // 部分的なJSONは無視
+                                    log(`[Chat API] JSON parse warning: ${trimmed.substring(0, 100)}`);
                                 }
+                            }
+                        }
+
+                        // ストリーム終了時にバッファに残った最後の1行を処理
+                        if (buffer.trim()) {
+                            try {
+                                const data = JSON.parse(buffer.trim());
+                                const content = data.message?.content || data.choices?.[0]?.delta?.content || "";
+                                if (content) {
+                                    fullResponse += content;
+                                    streamController.enqueue(encoder.encode(content));
+                                }
+                            } catch (e) {
+                                // 無視
                             }
                         }
                     } catch (error) {
@@ -159,7 +170,10 @@ export async function POST(req: NextRequest) {
             });
 
             return new Response(readableStream, {
-                headers: { "Content-Type": "text/event-stream" },
+                headers: {
+                    "Content-Type": "text/plain; charset=utf-8",
+                    "Cache-Control": "no-cache",
+                },
             });
         } else {
             const data = await response.json();
