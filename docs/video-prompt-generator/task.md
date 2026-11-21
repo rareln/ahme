@@ -1,0 +1,28 @@
+# Minimax / Hailuo AI H3 動画プロンプト自動生成機能 タスク一覧
+
+- [x] 既存アーキテクチャ調査（`components/Header.tsx`, `app/page.tsx`, `lib/translator.ts`, `components/Editor.tsx`）
+- [x] `lib/videoPromptGenerator.ts` の作成
+  - [x] スタイルモード定義（`cinematic` / `concept-viz`）と表示ラベル・説明
+  - [x] モデル解決ロジック（選択中AIモデル優先 → 未選択時は `gemma4:12b` → `gemma4:e4b` → その他生成モデルへフォールバック）
+  - [x] 複数段落・見出し＋本文・箇条書き・区切り線に対応したシーン分割ロジック（`splitIntoVideoScenes`）
+  - [x] Minimax / Hailuo AI H3 最適化システムプロンプト設計（抽象概念の具体映像化、5〜6秒の単一明確カメラワーク、物理的動き）
+  - [x] 出力フォーマット整形＆サニタイズフィルタ（挨拶・前置き・オウム返し・後書き除去、統一Markdown形式出力）
+  - [x] 既存 `/api/chat`（`stream: true`, `think: false`）を利用したストリーミング生成クライアント（中断対応）
+- [x] `components/Header.tsx` の拡張
+  - [x] ツールバー（「翻訳」ボタンの隣）に「🎬 動画プロンプト」ドロップダウンボタンを追加
+  - [x] 「シネマティック（実写・映画風）」「コンセプト・ビジュアライゼーション」選択UIの実装
+- [x] `app/page.tsx` の拡張
+  - [x] 非破壊の新規タブ `[Minimax] 元のタブ名` の作成・アクティブ化とリアルタイムストリーミング追記
+  - [x] 選択範囲あり→選択テキスト、なし→全文の自動判定
+  - [x] 進捗バー（例：`動画プロンプト生成中... (2/5 シーン)`、スタイル名、使用モデル名）とキャンセルボタンの実装
+  - [x] 完了・中断・エラー通知およびタブクローズ時の中断処理
+- [x] 単体テストによる検証（シーン分割、モデル選定、サニタイズ＆Markdown整形、プロンプト構築）
+- [x] `npm run build` によるビルドエラー検証
+- [x] `walkthrough.md` の作成
+- [x] Minimax H3 正式マルチモーダル構文アップデート（`lib/videoPromptGenerator.ts`）
+  - [x] 3つの小文字スネークケースキー（`integrated_multimodal_description` / `overall_soundscape` / `non_diegetic_music`）の厳密出力・正規化
+  - [x] `[Shot 1]` / `[Shot 2] At 00:04.000, the camera cuts to ...` マルチショット構成と `the same ...` による被写体一貫性維持指示
+  - [x] セリフ・ナレーション時の `<d>[Japanese] ... </d>` / `<d>[English] ... </d>`・`off-screen voiceover`・`No person appears on screen, and no visible lips move.` 対応
+  - [x] スタイル別（シネマティック／コンセプト・ビジュアライゼーション）の音響・BGM設計指針をシステムプロンプトへ反映
+  - [x] 出力フォーマットを `**【Minimax H3 マルチモーダルプロンプト】**` / `**【構成・演出解説】**`（ショット構成・カメラ／音響・BGM設計）へ更新
+  - [x] 単体テスト全通過および `npm run build` 成功確認

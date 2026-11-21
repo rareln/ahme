@@ -27,6 +27,15 @@ import {
   splitIntoTranslationChunks,
   translateChunkWithRepair,
 } from "@/lib/translator";
+import {
+  type VideoPromptStyle,
+  generateVideoPromptStream,
+  getVideoPromptStyleShortLabel,
+  getVideoPromptTabTitle,
+  joinVideoScenes,
+  resolveVideoPromptModel,
+  splitIntoVideoScenes,
+} from "@/lib/videoPromptGenerator";
 
 /** ユニークID生成 */
 function generateId(): string {
@@ -159,6 +168,15 @@ interface TranslationState {
   retryStatus?: string | null;
 }
 
+interface VideoPromptState {
+  targetTabId: string;
+  style: VideoPromptStyle;
+  currentScene: number;
+  totalScenes: number;
+  model: string;
+  isSelection: boolean;
+}
+
 export default function Home() {
   return (
     <EditorProvider>
@@ -246,10 +264,20 @@ function HomeContent() {
   const translationAbortRef = useRef<AbortController | null>(null);
   const isTranslatingRef = useRef(false);
 
+  // --- 動画プロンプト生成状態 ---
+  const [videoPromptState, setVideoPromptState] = useState<VideoPromptState | null>(null);
+  const videoPromptStateRef = useRef<VideoPromptState | null>(null);
+  videoPromptStateRef.current = videoPromptState;
+  const videoPromptAbortRef = useRef<AbortController | null>(null);
+  const isGeneratingVideoPromptRef = useRef(false);
+
   useEffect(() => {
     return () => {
       if (translationAbortRef.current) {
         translationAbortRef.current.abort();
+      }
+      if (videoPromptAbortRef.current) {
+        videoPromptAbortRef.current.abort();
       }
       if (noticeTimerRef.current) {
         clearTimeout(noticeTimerRef.current);
@@ -326,6 +354,9 @@ function HomeContent() {
     if (translationStateRef.current?.targetTabId === id && translationAbortRef.current) {
       translationAbortRef.current.abort();
     }
+    if (videoPromptStateRef.current?.targetTabId === id && videoPromptAbortRef.current) {
+      videoPromptAbortRef.current.abort();
+    }
     setTabs((prev) => {
       if (prev.length <= 1) {
         const newTab = createNewTab([]);
@@ -375,7 +406,8 @@ function HomeContent() {
           newContent.trim().length === 0 &&
           !t.filePath &&
           !t.title.startsWith("[EN] ") &&
-          !t.title.startsWith("[JA] ")
+          !t.title.startsWith("[JA] ") &&
+          !t.title.startsWith("[Minimax] ")
         ) {
           newTitle = "無題";
         }
@@ -515,7 +547,7 @@ function HomeContent() {
 
   const handleTranslate = useCallback(
     async (direction: TranslationDirection) => {
-      if (isTranslatingRef.current) return;
+      if (isTranslatingRef.current || isGeneratingVideoPromptRef.current) return;
 
       const sourceTabId = activeTabIdRef.current;
       const sourceTab = tabsRef.current.find((t) => t.id === sourceTabId);
@@ -690,6 +722,175 @@ function HomeContent() {
     [editorContext, showNotice]
   );
 
+  // --- Minimax / Hailuo AI H3 動画プロンプト自動生成（非破壊・新規タブへストリーミング追記） ---
+  const handleCancelVideoPrompt = useCallback(() => {
+    if (videoPromptAbortRef.current) {
+      videoPromptAbortRef.current.abort();
+    }
+  }, []);
+
+  const handleGenerateVideoPrompt = useCallback(
+    async (style: VideoPromptStyle) => {
+      if (isTranslatingRef.current || isGeneratingVideoPromptRef.current) return;
+
+      const sourceTabId = activeTabIdRef.current;
+      const sourceTab = tabsRef.current.find((t) => t.id === sourceTabId);
+      if (!sourceTab) return;
+
+      // 現在のタブに選択範囲があれば選択テキスト、なければドキュメント全文を対象とする
+      const editor = editorContext.getEditor();
+      let selectedText = "";
+      if (editor) {
+        const selection = editor.getSelection();
+        if (selection && !selection.isEmpty()) {
+          selectedText = editor.getModel()?.getValueInRange(selection) ?? "";
+        }
+      }
+
+      const hasSelection = selectedText.trim().length > 0;
+      const sourceText = hasSelection
+        ? selectedText
+        : (editor?.getModel()?.getValue() ?? sourceTab.content);
+
+      if (!sourceText.trim()) {
+        showNotice("info", "動画プロンプトを生成するテキストがありません。");
+        return;
+      }
+
+      const scenes = splitIntoVideoScenes(sourceText);
+      if (scenes.length === 0) {
+        showNotice("info", "動画プロンプトを生成するテキストがありません。");
+        return;
+      }
+
+      isGeneratingVideoPromptRef.current = true;
+      const abortController = new AbortController();
+      videoPromptAbortRef.current = abortController;
+
+      let model = "";
+      try {
+        const availableModels = await fetchAvailableModels();
+        model = await resolveVideoPromptModel(
+          selectedAiModelRef.current,
+          availableModels
+        );
+      } catch (err: any) {
+        isGeneratingVideoPromptRef.current = false;
+        videoPromptAbortRef.current = null;
+        showNotice(
+          "error",
+          `動画プロンプト生成エラー: ${err?.message || "モデルを取得できませんでした"}`,
+          6000
+        );
+        return;
+      }
+
+      // 非破壊処理：元のタブには一切触れず、新しい未保存タブ [Minimax] を作成してアクティブ化
+      const targetTabId = generateId();
+      const newTab: TabData = {
+        id: targetTabId,
+        title: getVideoPromptTabTitle(sourceTab.title),
+        content: "",
+        language: "markdown",
+        isModified: true,
+      };
+
+      setTabs((prev) => [...prev, newTab]);
+      setActiveTabId(targetTabId);
+
+      setVideoPromptState({
+        targetTabId,
+        style,
+        currentScene: 1,
+        totalScenes: scenes.length,
+        model,
+        isSelection: hasSelection,
+      });
+
+      let completedPrefix = "";
+      let completedScenes = 0;
+
+      try {
+        for (let i = 0; i < scenes.length; i++) {
+          if (abortController.signal.aborted) {
+            throw new DOMException("Aborted", "AbortError");
+          }
+
+          setVideoPromptState((prev) =>
+            prev
+              ? { ...prev, currentScene: i + 1, totalScenes: scenes.length }
+              : null
+          );
+
+          const formattedScene = await generateVideoPromptStream({
+            sceneIndex: i,
+            sceneText: scenes[i],
+            style,
+            model,
+            signal: abortController.signal,
+            onFormattedUpdate: (liveFormatted) => {
+              const nextContent = joinVideoScenes(
+                completedPrefix,
+                liveFormatted
+              );
+              setTabs((prev) =>
+                prev.map((t) =>
+                  t.id === targetTabId
+                    ? { ...t, content: nextContent, isModified: true }
+                    : t
+                )
+              );
+            },
+          });
+
+          completedPrefix = joinVideoScenes(completedPrefix, formattedScene);
+          completedScenes = i + 1;
+
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.id === targetTabId
+                ? { ...t, content: completedPrefix, isModified: true }
+                : t
+            )
+          );
+        }
+
+        // 最終シーンの DOM / Monaco 反映を1フレーム待機してから状態を完了へ
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => resolve())
+        );
+
+        showNotice(
+          "success",
+          `動画プロンプトを生成しました (${scenes.length}シーン / ${getVideoPromptStyleShortLabel(style)} / モデル: ${model})`,
+          4500
+        );
+      } catch (err: any) {
+        if (err?.name === "AbortError" || abortController.signal.aborted) {
+          showNotice(
+            "info",
+            completedScenes > 0
+              ? `動画プロンプト生成を中断しました（${completedScenes}/${scenes.length} シーンまで出力済み）`
+              : "動画プロンプト生成を中断しました。",
+            4500
+          );
+        } else {
+          console.error("[VideoPrompt] Error:", err);
+          showNotice(
+            "error",
+            `動画プロンプト生成エラー: ${err?.message || "不明なエラー"}`,
+            6000
+          );
+        }
+      } finally {
+        isGeneratingVideoPromptRef.current = false;
+        videoPromptAbortRef.current = null;
+        setVideoPromptState(null);
+      }
+    },
+    [editorContext, showNotice]
+  );
+
   const handleSearch = useCallback(() => {
     setSearchTrigger((p) => p + 1);
   }, []);
@@ -819,6 +1020,8 @@ function HomeContent() {
         onReplace={handleReplace}
         onTranslate={handleTranslate}
         isTranslating={translationState !== null}
+        onGenerateVideoPrompt={handleGenerateVideoPrompt}
+        isGeneratingVideoPrompt={videoPromptState !== null}
         onSettings={() => setSettingsOpen(true)}
         fontSize={settings.fontSize}
         onFontSizeChange={(size) => setSettings(prev => ({ ...prev, fontSize: size }))}
@@ -880,6 +1083,46 @@ function HomeContent() {
         </div>
       )}
 
+      {/* 動画プロンプト生成進捗インジケータ・キャンセルバー */}
+      {videoPromptState && (
+        <div className="flex items-center justify-between gap-4 px-4 py-2 bg-ahme-primary-muted/40 border-b border-ahme-primary-ring/40 text-xs">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
+            <Loader2 size={14} className="animate-spin text-ahme-primary-text shrink-0" />
+            <span className="font-semibold text-ahme-text-primary whitespace-nowrap">
+              動画プロンプト生成中... ({videoPromptState.currentScene}/{videoPromptState.totalScenes} シーン)
+            </span>
+            <span className="px-1.5 py-0.5 rounded bg-ahme-surface/80 border border-ahme-surface-border text-ahme-text-secondary whitespace-nowrap">
+              {getVideoPromptStyleShortLabel(videoPromptState.style)}
+            </span>
+            <span className="px-1.5 py-0.5 rounded bg-ahme-surface/80 border border-ahme-surface-border text-ahme-text-muted whitespace-nowrap">
+              {videoPromptState.isSelection ? "選択範囲" : "全文"}
+            </span>
+            <span
+              className="text-ahme-text-muted truncate"
+              title={`使用モデル: ${videoPromptState.model}`}
+            >
+              モデル: {videoPromptState.model}
+            </span>
+            <div className="hidden sm:block w-32 h-1.5 bg-ahme-surface rounded-full overflow-hidden shrink-0">
+              <div
+                className="h-full bg-ahme-primary transition-all duration-300"
+                style={{
+                  width: `${Math.round((videoPromptState.currentScene / videoPromptState.totalScenes) * 100)}%`,
+                }}
+              />
+            </div>
+          </div>
+          <button
+            onClick={handleCancelVideoPrompt}
+            className="flex items-center gap-1 px-2.5 py-1 rounded bg-ahme-error-muted hover:bg-ahme-error border border-ahme-error-border text-ahme-error-text hover:text-white font-medium transition-colors shrink-0 cursor-pointer"
+            title="動画プロンプト生成を途中で中断する"
+          >
+            <X size={12} />
+            <span>キャンセル</span>
+          </button>
+        </div>
+      )}
+
       {/* メインコンテンツ: エディタ + AIパネル (2ペイン) */}
       <main className="flex-1 overflow-hidden relative">
         {!panelsMounted ? null : (
@@ -913,7 +1156,8 @@ function HomeContent() {
                         setScrollPositions(prev => ({ ...prev, [activeTab.id]: scrollTop }));
                       }}
                       streamedContent={
-                        translationState?.targetTabId === activeTab.id
+                        translationState?.targetTabId === activeTab.id ||
+                        videoPromptState?.targetTabId === activeTab.id
                           ? activeTab.content
                           : undefined
                       }
