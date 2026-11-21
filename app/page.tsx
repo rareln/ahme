@@ -15,7 +15,18 @@ import {
   type GroupImperativeHandle,
 } from "react-resizable-panels";
 import AiPanel from "@/components/AiPanel";
-import { EditorProvider } from "@/components/EditorContext";
+import { EditorProvider, useEditorContext } from "@/components/EditorContext";
+import { Loader2, X } from "lucide-react";
+import {
+  type TranslationDirection,
+  fetchAvailableModels,
+  getDirectionLabel,
+  getTranslationTabTitle,
+  joinTranslatedChunks,
+  resolveTranslationModel,
+  splitIntoTranslationChunks,
+  translateChunkWithRepair,
+} from "@/lib/translator";
 
 /** ユニークID生成 */
 function generateId(): string {
@@ -138,7 +149,27 @@ function getLanguageFromPath(filePath: string): string {
   return map[ext] ?? "plaintext";
 }
 
+interface TranslationState {
+  targetTabId: string;
+  direction: TranslationDirection;
+  currentBlock: number;
+  totalBlocks: number;
+  model: string;
+  isSelection: boolean;
+  retryStatus?: string | null;
+}
+
 export default function Home() {
+  return (
+    <EditorProvider>
+      <HomeContent />
+    </EditorProvider>
+  );
+}
+
+function HomeContent() {
+  const editorContext = useEditorContext();
+
   // ★ ハイドレーションエラー対策：マウント状態の管理
   const [isMounted, setIsMounted] = useState(false);
   useEffect(() => { setIsMounted(true); }, []);
@@ -186,7 +217,45 @@ export default function Home() {
   const [searchTrigger, setSearchTrigger] = useState(0);
   const [replaceTrigger, setReplaceTrigger] = useState(0);
   const [closingTabId, setClosingTabId] = useState<string | null>(null);
-  const [pdfNotice, setPdfNotice] = useState<{ type: "success" | "error"; message: string } | null>(null);
+  const [notice, setNotice] = useState<{ type: "success" | "info" | "error"; message: string } | null>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showNotice = useCallback(
+    (type: "success" | "info" | "error", message: string, durationMs = 4500) => {
+      if (noticeTimerRef.current) {
+        clearTimeout(noticeTimerRef.current);
+      }
+      setNotice({ type, message });
+      noticeTimerRef.current = setTimeout(() => {
+        setNotice(null);
+        noticeTimerRef.current = null;
+      }, durationMs);
+    },
+    []
+  );
+
+  // --- 翻訳状態・AIモデル参照 ---
+  const selectedAiModelRef = useRef<string>("");
+  const handleSelectedModelChange = useCallback((model: string) => {
+    selectedAiModelRef.current = model;
+  }, []);
+
+  const [translationState, setTranslationState] = useState<TranslationState | null>(null);
+  const translationStateRef = useRef<TranslationState | null>(null);
+  translationStateRef.current = translationState;
+  const translationAbortRef = useRef<AbortController | null>(null);
+  const isTranslatingRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (translationAbortRef.current) {
+        translationAbortRef.current.abort();
+      }
+      if (noticeTimerRef.current) {
+        clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
 
   // --- スクロール位置の管理 ---
   const [scrollPositions, setScrollPositions] = useState<Record<string, number>>(() => {
@@ -254,6 +323,9 @@ export default function Home() {
   }, []);
 
   const doCloseTab = useCallback((id: string) => {
+    if (translationStateRef.current?.targetTabId === id && translationAbortRef.current) {
+      translationAbortRef.current.abort();
+    }
     setTabs((prev) => {
       if (prev.length <= 1) {
         const newTab = createNewTab([]);
@@ -299,7 +371,12 @@ export default function Home() {
               newTitle = firstLine.slice(0, 20);
             }
           }
-        } else if (newContent.trim().length === 0 && !t.filePath) {
+        } else if (
+          newContent.trim().length === 0 &&
+          !t.filePath &&
+          !t.title.startsWith("[EN] ") &&
+          !t.title.startsWith("[JA] ")
+        ) {
           newTitle = "無題";
         }
 
@@ -419,27 +496,199 @@ export default function Home() {
 
       if (result.success) {
         const savedName = result.filePath ? getFileName(result.filePath) : defaultName;
-        setPdfNotice({
-          type: "success",
-          message: `PDFをエクスポートしました: ${savedName}`,
-        });
-        setTimeout(() => setPdfNotice(null), 4000);
+        showNotice("success", `PDFをエクスポートしました: ${savedName}`, 4000);
       } else {
-        setPdfNotice({
-          type: "error",
-          message: `PDF出力エラー: ${result.error || "不明なエラー"}`,
-        });
-        setTimeout(() => setPdfNotice(null), 5000);
+        showNotice("error", `PDF出力エラー: ${result.error || "不明なエラー"}`, 5000);
       }
     } catch (e: any) {
       console.error("PDFエクスポートエラー:", e);
-      setPdfNotice({
-        type: "error",
-        message: `PDF出力エラー: ${e?.message || "不明なエラー"}`,
-      });
-      setTimeout(() => setPdfNotice(null), 5000);
+      showNotice("error", `PDF出力エラー: ${e?.message || "不明なエラー"}`, 5000);
+    }
+  }, [showNotice]);
+
+  // --- 完全オフライン翻訳（非破壊・新規タブへストリーミング追記） ---
+  const handleCancelTranslation = useCallback(() => {
+    if (translationAbortRef.current) {
+      translationAbortRef.current.abort();
     }
   }, []);
+
+  const handleTranslate = useCallback(
+    async (direction: TranslationDirection) => {
+      if (isTranslatingRef.current) return;
+
+      const sourceTabId = activeTabIdRef.current;
+      const sourceTab = tabsRef.current.find((t) => t.id === sourceTabId);
+      if (!sourceTab) return;
+
+      // 現在のタブに選択範囲があれば選択テキスト、なければドキュメント全文を対象とする
+      const editor = editorContext.getEditor();
+      let selectedText = "";
+      if (editor) {
+        const selection = editor.getSelection();
+        if (selection && !selection.isEmpty()) {
+          selectedText = editor.getModel()?.getValueInRange(selection) ?? "";
+        }
+      }
+
+      const hasSelection = selectedText.trim().length > 0;
+      const sourceText = hasSelection
+        ? selectedText
+        : (editor?.getModel()?.getValue() ?? sourceTab.content);
+
+      if (!sourceText.trim()) {
+        showNotice("info", "翻訳するテキストがありません。");
+        return;
+      }
+
+      const chunks = splitIntoTranslationChunks(sourceText);
+      if (chunks.length === 0) {
+        showNotice("info", "翻訳するテキストがありません。");
+        return;
+      }
+
+      isTranslatingRef.current = true;
+      const abortController = new AbortController();
+      translationAbortRef.current = abortController;
+
+      let availableModels: string[] = [];
+      let model = "";
+      try {
+        availableModels = await fetchAvailableModels();
+        model = await resolveTranslationModel(
+          selectedAiModelRef.current,
+          availableModels
+        );
+      } catch (err: any) {
+        isTranslatingRef.current = false;
+        translationAbortRef.current = null;
+        showNotice(
+          "error",
+          `翻訳エラー: ${err?.message || "翻訳モデルを取得できませんでした"}`,
+          6000
+        );
+        return;
+      }
+
+      // 非破壊処理：元のタブには一切触れず、新しいタブを作成してアクティブ化
+      const targetTabId = generateId();
+      const newTab: TabData = {
+        id: targetTabId,
+        title: getTranslationTabTitle(sourceTab.title, direction),
+        content: "",
+        language: sourceTab.language || "markdown",
+        isModified: true,
+      };
+
+      setTabs((prev) => [...prev, newTab]);
+      setActiveTabId(targetTabId);
+
+      setTranslationState({
+        targetTabId,
+        direction,
+        currentBlock: 1,
+        totalBlocks: chunks.length,
+        model,
+        isSelection: hasSelection,
+        retryStatus: null,
+      });
+
+      let completedPrefix = "";
+      let completedBlocks = 0;
+
+      try {
+        for (let i = 0; i < chunks.length; i++) {
+          if (abortController.signal.aborted) {
+            throw new DOMException("Aborted", "AbortError");
+          }
+
+          setTranslationState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  currentBlock: i + 1,
+                  totalBlocks: chunks.length,
+                  retryStatus: null,
+                }
+              : null
+          );
+
+          const repairedResult = await translateChunkWithRepair({
+            chunk: chunks[i],
+            direction,
+            model,
+            availableModels,
+            signal: abortController.signal,
+            onSanitizedUpdate: (liveSanitized) => {
+              const nextContent = joinTranslatedChunks(
+                completedPrefix,
+                liveSanitized
+              );
+              setTabs((prev) =>
+                prev.map((t) =>
+                  t.id === targetTabId
+                    ? { ...t, content: nextContent, isModified: true }
+                    : t
+                )
+              );
+            },
+            onRetryStatus: (retryStatus) => {
+              setTranslationState((prev) =>
+                prev ? { ...prev, retryStatus } : null
+              );
+            },
+          });
+
+          completedPrefix = joinTranslatedChunks(
+            completedPrefix,
+            repairedResult.text
+          );
+          completedBlocks = i + 1;
+
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.id === targetTabId
+                ? { ...t, content: completedPrefix, isModified: true }
+                : t
+            )
+          );
+        }
+
+        // 最終チャンクの DOM / Monaco 反映を1フレーム待機してから状態を完了へ
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => resolve())
+        );
+
+        showNotice(
+          "success",
+          `翻訳が完了しました (${getDirectionLabel(direction)} / モデル: ${model})`,
+          4500
+        );
+      } catch (err: any) {
+        if (err?.name === "AbortError" || abortController.signal.aborted) {
+          showNotice(
+            "info",
+            completedBlocks > 0
+              ? `翻訳を中断しました（${completedBlocks}/${chunks.length} ブロックまで出力済み）`
+              : "翻訳を中断しました。",
+            4500
+          );
+        } else {
+          console.error("[Translation] Error:", err);
+          showNotice(
+            "error",
+            `翻訳エラー: ${err?.message || "不明なエラー"}`,
+            6000
+          );
+        }
+      } finally {
+        isTranslatingRef.current = false;
+        translationAbortRef.current = null;
+        setTranslationState(null);
+      }
+    },
+    [editorContext, showNotice]
+  );
 
   const handleSearch = useCallback(() => {
     setSearchTrigger((p) => p + 1);
@@ -560,137 +809,192 @@ export default function Home() {
   if (!isMounted) return null;
 
   return (
-    <EditorProvider>
-      <div className="flex flex-col h-screen bg-ahme-bg text-white">
-        <Header
-          onOpenFile={handleOpenFile}
-          onSave={() => handleSave()}
-          onSaveAs={() => handleSaveAs()}
-          onExportPdf={handleExportPdf}
-          onSearch={handleSearch}
-          onReplace={handleReplace}
-          onSettings={() => setSettingsOpen(true)}
-          fontSize={settings.fontSize}
-          onFontSizeChange={(size) => setSettings(prev => ({ ...prev, fontSize: size }))}
-          aiEnabled={aiEnabled}
-          onToggleAi={() => setAiEnabled(!aiEnabled)}
-        />
+    <div className="flex flex-col h-screen bg-ahme-bg text-white">
+      <Header
+        onOpenFile={handleOpenFile}
+        onSave={() => handleSave()}
+        onSaveAs={() => handleSaveAs()}
+        onExportPdf={handleExportPdf}
+        onSearch={handleSearch}
+        onReplace={handleReplace}
+        onTranslate={handleTranslate}
+        isTranslating={translationState !== null}
+        onSettings={() => setSettingsOpen(true)}
+        fontSize={settings.fontSize}
+        onFontSizeChange={(size) => setSettings(prev => ({ ...prev, fontSize: size }))}
+        aiEnabled={aiEnabled}
+        onToggleAi={() => setAiEnabled(!aiEnabled)}
+      />
 
-        <TabBar
-          tabs={tabs}
-          activeTabId={activeTabId}
-          onSelectTab={setActiveTabId}
-          onAddTab={handleAddTab}
-          onCloseTab={handleCloseTab}
-          onReorderTabs={handleReorderTabs}
-        />
+      <TabBar
+        tabs={tabs}
+        activeTabId={activeTabId}
+        onSelectTab={setActiveTabId}
+        onAddTab={handleAddTab}
+        onCloseTab={handleCloseTab}
+        onReorderTabs={handleReorderTabs}
+      />
 
-        {/* メインコンテンツ: エディタ + AIパネル (2ペイン) */}
-        <main className="flex-1 overflow-hidden relative">
-          {!panelsMounted ? null : (
-            <PanelGroup
-              groupRef={panelGroupRef}
-              // ★ TSエラーを回避し、下の「65」と「35」を強制的に読み込ませる
-              defaultLayout={undefined}
-              // ★ ライブラリの正しい指定に戻す
-              orientation="horizontal"
-              id="main-layout"
-              onLayoutChanged={handlePanelLayoutChanged}
-              // ★ AIのON/OFF時に骨組みごと再構築する
-              key={aiEnabled ? "ai-on" : "ai-off"}
+      {/* 翻訳進捗インジケータ・キャンセルバー */}
+      {translationState && (
+        <div className="flex items-center justify-between gap-4 px-4 py-2 bg-ahme-primary-muted/40 border-b border-ahme-primary-ring/40 text-xs">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
+            <Loader2 size={14} className="animate-spin text-ahme-primary-text shrink-0" />
+            <span className="font-semibold text-ahme-text-primary whitespace-nowrap">
+              翻訳中... ({translationState.currentBlock}/{translationState.totalBlocks} ブロック)
+            </span>
+            <span className="px-1.5 py-0.5 rounded bg-ahme-surface/80 border border-ahme-surface-border text-ahme-text-secondary whitespace-nowrap">
+              {getDirectionLabel(translationState.direction)}
+            </span>
+            <span className="px-1.5 py-0.5 rounded bg-ahme-surface/80 border border-ahme-surface-border text-ahme-text-muted whitespace-nowrap">
+              {translationState.isSelection ? "選択範囲" : "全文"}
+            </span>
+            <span
+              className="text-ahme-text-muted truncate"
+              title={`使用モデル: ${translationState.model}`}
             >
-              {/* ★ ライブラリが計算不能にならないよう、サイズを「文字列」に戻す */}
-              <Panel defaultSize="65" minSize="20" id="editor-panel">
-                <div className="relative w-full h-full min-w-0 overflow-hidden">
-                  <div className="absolute inset-0">
-                    {activeTab && (
-                      <MemoEditor
-                        key={activeTab.id}
-                        defaultValue={activeTab.content}
-                        language={activeTab.language}
-                        settings={settings}
-                        onChange={handleContentChange}
-                        onCursorChange={handleCursorChange}
-                        showSearch={searchTrigger}
-                        showReplace={replaceTrigger}
-                        initialScrollTop={scrollPositions[activeTab.id] ?? 0}
-                        onScrollSave={(scrollTop) => {
-                          setScrollPositions(prev => ({ ...prev, [activeTab.id]: scrollTop }));
-                        }}
-                      />
-                    )}
-                  </div>
-                </div>
-              </Panel>
-
-              {aiEnabled && (
-                <>
-                  <PanelResizeHandle
-                    id="main-resizer"
-                    className="w-1.5 bg-ahme-resizer hover:bg-ahme-resizer-hover transition-colors cursor-col-resize flex items-center justify-center relative z-10"
-                  >
-                    <div className="h-8 w-px bg-ahme-resizer-handle" />
-                  </PanelResizeHandle>
-                  {/* ★ こちらもサイズを「文字列」に戻す */}
-                  <Panel defaultSize="35" minSize="15" maxSize="80" id="ai-panel">
-                    <div className="relative w-full h-full min-w-0 overflow-hidden">
-                      <div className="absolute inset-0">
-                        <AiPanel
-                          editorContent={activeTab?.content || ""}
-                          currentFilePath={activeTab?.filePath || null}
-                        />
-                      </div>
-                    </div>
-                  </Panel>
-                </>
-              )}
-            </PanelGroup>
-          )}
-        </main>
-
-        <StatusBar
-          line={cursorLine}
-          column={cursorColumn}
-          language={activeTab?.language ?? "text"}
-        />
-
-        <SettingsDialog
-          isOpen={settingsOpen}
-          settings={settings}
-          onClose={() => setSettingsOpen(false)}
-          onSave={setSettings}
-        />
-
-        <SaveConfirmDialog
-          isOpen={closingTabId !== null}
-          fileName={tabs.find((t) => t.id === closingTabId)?.title ?? ""}
-          onSave={handleConfirmSave}
-          onDiscard={handleConfirmDiscard}
-          onCancel={handleConfirmCancel}
-        />
-
-        <DownloadProgressWidget />
-
-        {pdfNotice && (
-          <div
-            className={`fixed bottom-8 right-6 z-50 flex items-center gap-2.5 px-4 py-2.5 rounded-lg shadow-lg border text-sm font-medium transition-all ${
-              pdfNotice.type === "success"
-                ? "bg-ahme-surface border-ahme-confirm-border text-ahme-confirm-text"
-                : "bg-ahme-surface border-red-500/60 text-red-300"
-            }`}
-          >
-            <span>{pdfNotice.type === "success" ? "✅" : "⚠️"}</span>
-            <span>{pdfNotice.message}</span>
-            <button
-              onClick={() => setPdfNotice(null)}
-              className="ml-2 text-ahme-text-faint hover:text-white text-xs"
-              title="閉じる"
-            >
-              ✕
-            </button>
+              モデル: {translationState.model}
+            </span>
+            {translationState.retryStatus && (
+              <span className="px-1.5 py-0.5 rounded bg-ahme-warning-muted border border-ahme-warning-border text-ahme-warning-text whitespace-nowrap">
+                {translationState.retryStatus}
+              </span>
+            )}
+            <div className="hidden sm:block w-32 h-1.5 bg-ahme-surface rounded-full overflow-hidden shrink-0">
+              <div
+                className="h-full bg-ahme-primary transition-all duration-300"
+                style={{
+                  width: `${Math.round((translationState.currentBlock / translationState.totalBlocks) * 100)}%`,
+                }}
+              />
+            </div>
           </div>
+          <button
+            onClick={handleCancelTranslation}
+            className="flex items-center gap-1 px-2.5 py-1 rounded bg-ahme-error-muted hover:bg-ahme-error border border-ahme-error-border text-ahme-error-text hover:text-white font-medium transition-colors shrink-0 cursor-pointer"
+            title="翻訳を途中で中断する"
+          >
+            <X size={12} />
+            <span>キャンセル</span>
+          </button>
+        </div>
+      )}
+
+      {/* メインコンテンツ: エディタ + AIパネル (2ペイン) */}
+      <main className="flex-1 overflow-hidden relative">
+        {!panelsMounted ? null : (
+          <PanelGroup
+            groupRef={panelGroupRef}
+            // ★ TSエラーを回避し、下の「65」と「35」を強制的に読み込ませる
+            defaultLayout={undefined}
+            // ★ ライブラリの正しい指定に戻す
+            orientation="horizontal"
+            id="main-layout"
+            onLayoutChanged={handlePanelLayoutChanged}
+            // ★ AIのON/OFF時に骨組みごと再構築する
+            key={aiEnabled ? "ai-on" : "ai-off"}
+          >
+            {/* ★ ライブラリが計算不能にならないよう、サイズを「文字列」に戻す */}
+            <Panel defaultSize="65" minSize="20" id="editor-panel">
+              <div className="relative w-full h-full min-w-0 overflow-hidden">
+                <div className="absolute inset-0">
+                  {activeTab && (
+                    <MemoEditor
+                      key={activeTab.id}
+                      defaultValue={activeTab.content}
+                      language={activeTab.language}
+                      settings={settings}
+                      onChange={handleContentChange}
+                      onCursorChange={handleCursorChange}
+                      showSearch={searchTrigger}
+                      showReplace={replaceTrigger}
+                      initialScrollTop={scrollPositions[activeTab.id] ?? 0}
+                      onScrollSave={(scrollTop) => {
+                        setScrollPositions(prev => ({ ...prev, [activeTab.id]: scrollTop }));
+                      }}
+                      streamedContent={
+                        translationState?.targetTabId === activeTab.id
+                          ? activeTab.content
+                          : undefined
+                      }
+                    />
+                  )}
+                </div>
+              </div>
+            </Panel>
+
+            {aiEnabled && (
+              <>
+                <PanelResizeHandle
+                  id="main-resizer"
+                  className="w-1.5 bg-ahme-resizer hover:bg-ahme-resizer-hover transition-colors cursor-col-resize flex items-center justify-center relative z-10"
+                >
+                  <div className="h-8 w-px bg-ahme-resizer-handle" />
+                </PanelResizeHandle>
+                {/* ★ こちらもサイズを「文字列」に戻す */}
+                <Panel defaultSize="35" minSize="15" maxSize="80" id="ai-panel">
+                  <div className="relative w-full h-full min-w-0 overflow-hidden">
+                    <div className="absolute inset-0">
+                      <AiPanel
+                        editorContent={activeTab?.content || ""}
+                        currentFilePath={activeTab?.filePath || null}
+                        onSelectedModelChange={handleSelectedModelChange}
+                      />
+                    </div>
+                  </div>
+                </Panel>
+              </>
+            )}
+          </PanelGroup>
         )}
-      </div>
-    </EditorProvider>
+      </main>
+
+      <StatusBar
+        line={cursorLine}
+        column={cursorColumn}
+        language={activeTab?.language ?? "text"}
+      />
+
+      <SettingsDialog
+        isOpen={settingsOpen}
+        settings={settings}
+        onClose={() => setSettingsOpen(false)}
+        onSave={setSettings}
+      />
+
+      <SaveConfirmDialog
+        isOpen={closingTabId !== null}
+        fileName={tabs.find((t) => t.id === closingTabId)?.title ?? ""}
+        onSave={handleConfirmSave}
+        onDiscard={handleConfirmDiscard}
+        onCancel={handleConfirmCancel}
+      />
+
+      <DownloadProgressWidget />
+
+      {notice && (
+        <div
+          className={`fixed bottom-8 right-6 z-50 flex items-center gap-2.5 px-4 py-2.5 rounded-lg shadow-lg border text-sm font-medium transition-all ${
+            notice.type === "success"
+              ? "bg-ahme-surface border-ahme-confirm-border text-ahme-confirm-text"
+              : notice.type === "info"
+                ? "bg-ahme-surface border-ahme-primary-ring/60 text-ahme-primary-text"
+                : "bg-ahme-surface border-red-500/60 text-red-300"
+          }`}
+        >
+          <span>
+            {notice.type === "success" ? "✅" : notice.type === "info" ? "ℹ️" : "⚠️"}
+          </span>
+          <span>{notice.message}</span>
+          <button
+            onClick={() => setNotice(null)}
+            className="ml-2 text-ahme-text-faint hover:text-white text-xs"
+            title="閉じる"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+    </div>
   );
 }

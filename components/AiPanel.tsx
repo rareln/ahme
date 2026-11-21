@@ -14,6 +14,7 @@ interface Message {
 interface AiPanelProps {
     editorContent: string;
     currentFilePath?: string | null;
+    onSelectedModelChange?: (model: string) => void;
 }
 
 /** チャット履歴 */
@@ -391,7 +392,7 @@ function AttachmentChip({
     );
 }
 
-export default function AiPanel({ editorContent, currentFilePath }: AiPanelProps) {
+export default function AiPanel({ editorContent, currentFilePath, onSelectedModelChange }: AiPanelProps) {
     const [isMounted, setIsMounted] = useState(false);
     useEffect(() => { setIsMounted(true); }, []);
 
@@ -595,6 +596,12 @@ export default function AiPanel({ editorContent, currentFilePath }: AiPanelProps
     };
 
     useEffect(() => { fetchModels(); }, []);
+
+    useEffect(() => {
+        if (selectedModel && onSelectedModelChange) {
+            onSelectedModelChange(selectedModel);
+        }
+    }, [selectedModel, onSelectedModelChange]);
 
     useEffect(() => {
         localStorage.setItem('ahme-chat-font-size', String(fontSize));

@@ -1,0 +1,36 @@
+# ローカルOllama 完全オフライン翻訳機能 タスク一覧
+
+- [x] 既存コードベース調査（`app/page.tsx`, `components/Header.tsx`, `components/Editor.tsx`, `components/EditorContext.tsx`, `components/AiPanel.tsx`, `app/api/chat/route.ts`, `app/api/models/route.ts`）
+- [x] `lib/translator.ts` の作成
+  - [x] Markdown・LaTeX構造（コードブロック・`$$...$$`）を壊さない段落（空行）単位チャンク分割ロジック（約1,500〜2,000文字）
+  - [x] 厳密な翻訳プロンプト定義（日→英 / 英→日、要約・解説禁止、Markdown・LaTeX構文維持）
+  - [x] モデル選択解決ロジック（`TranslateGemma:latest` 優先、未存在時は選択中AIモデルへフォールバック）
+  - [x] `/api/chat`（`stream: true`, `think: false`）によるストリーミング翻訳クライアント（中断対応）
+- [x] `components/Editor.tsx` の拡張
+  - [x] 外部からのストリーミング追記をMonacoエディタへリアルタイム反映する仕組み（差分追記・自動スクロール・再帰更新防止）
+- [x] `components/AiPanel.tsx` の拡張
+  - [x] 現在選択中のAIモデルを親コンポーネント（`app/page.tsx`）へ同期するコールバック追加
+- [x] `components/Header.tsx` の拡張
+  - [x] ツールバーに「翻訳」ドロップダウンボタン（日→英 / 英→日）を追加
+- [x] `app/page.tsx` の拡張
+  - [x] `EditorProvider` の階層調整により選択範囲取得を可能に
+  - [x] 非破壊の新規タブ作成（`[EN] 元のタブ名` / `[JA] 元のタブ名`）とアクティブ化
+  - [x] 選択範囲あり→選択テキスト、なし→全文を自動判定してチャンク順にストリーミング追記
+  - [x] 進捗インジケータ（例：`翻訳中... (2/5 ブロック)`）とキャンセルボタンの表示
+  - [x] 完了・中断・エラー通知トースト表示
+- [x] チャンク分割ロジックの単体動作確認
+- [x] `npm run build` によるビルドエラー検証
+- [x] `walkthrough.md` の作成
+- [x] 翻訳結果の後処理サニタイズフィルタ追加（`sanitizeTranslatedChunk`, `joinTranslatedChunks`）
+  - [x] `STRICT RULES:` / `Strict Rules:` / `厳守事項:` のオウム返しブロック除去（冒頭・途中・末尾対応、コードブロック保護）
+  - [x] チャット的前置き文（`Here's the translation...:` / `以下は翻訳結果です：` 等）および定型後書きの除去
+  - [x] 空チャンク処理・3連以上の空行を標準の2連改行へ正規化
+  - [x] ストリーミング受信中（`onSanitizedUpdate`）とチャンク確定・結合時の双方への適用
+  - [x] プロンプト構造の見直し（`system` に自然文規約を集約し、`user` には翻訳対象本文のみを渡す分離設計）
+  - [x] ダミーノイズを用いた単体テスト10スイート全通過および `npm run build` 成功確認
+- [x] 日→英翻訳の未翻訳（日本語残留）自動検知・修復機能の追加
+  - [x] `hasUntranslatedJapanese` の実装（フェンスコードブロック・インラインコード除外、かな検出および日本語文字比率 > 5% 判定）
+  - [x] `translateChunkWithRepair`・`selectFallbackHigherModel` の実装（同一モデル強調プロンプト最大1回リトライ → `gemma4:12b` / `gemma4:e4b` / `gemma3:12b` 等の上位モデル自動フォールバック）
+  - [x] チャンク分割目標サイズの最適化（1,500〜2,000文字 → 800〜1,200文字、コードブロック・数式ブロック保護維持）
+  - [x] 進捗バーへの再翻訳・フォールバック状況表示（`app/page.tsx`）
+  - [x] 単体テスト（日本語残留検知・コードブロック誤検知防止・リトライ＆上位モデルフォールバック・チャンクサイズ）通過および `npm run build` 成功確認

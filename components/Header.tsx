@@ -1,8 +1,10 @@
 "use client";
 
-import React from "react";
+import React, { useState, useRef, useEffect } from "react";
+import { ChevronDown, Loader2 } from "lucide-react";
 // ★ EditorContext から useEditorContext をインポート
-import { useEditorContext } from "./EditorContext"; 
+import { useEditorContext } from "./EditorContext";
+import type { TranslationDirection } from "@/lib/translator";
 
 interface HeaderProps {
   onOpenFile: () => void;
@@ -11,6 +13,8 @@ interface HeaderProps {
   onExportPdf?: () => void;
   onSearch: () => void;
   onReplace: () => void;
+  onTranslate?: (direction: TranslationDirection) => void;
+  isTranslating?: boolean;
   onSettings: () => void;
   fontSize: number;
   onFontSizeChange: (size: number) => void;
@@ -26,6 +30,8 @@ export default function Header({
   onExportPdf,
   onSearch,
   onReplace,
+  onTranslate,
+  isTranslating = false,
   onSettings,
   fontSize,
   onFontSizeChange,
@@ -34,7 +40,42 @@ export default function Header({
 }: HeaderProps) {
   
   // ★ コンテキストを取得
-  const editorContext = useEditorContext(); 
+  const editorContext = useEditorContext();
+  const [translateMenuOpen, setTranslateMenuOpen] = useState(false);
+  const translateMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!translateMenuOpen) return;
+
+    const handleClickOutside = (e: MouseEvent) => {
+      if (
+        translateMenuRef.current &&
+        !translateMenuRef.current.contains(e.target as Node)
+      ) {
+        setTranslateMenuOpen(false);
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setTranslateMenuOpen(false);
+      }
+    };
+
+    document.addEventListener("mousedown", handleClickOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [translateMenuOpen]);
+
+  const handleSelectTranslate = (direction: TranslationDirection) => {
+    setTranslateMenuOpen(false);
+    if (onTranslate && !isTranslating) {
+      onTranslate(direction);
+    }
+  };
 
   // --- Undo / Redo 実行関数 ---
   const handleUndo = () => {
@@ -74,6 +115,92 @@ export default function Header({
 
         <MenuButton icon="🔍" label="検索" onClick={onSearch} />
         <MenuButton icon="🔄" label="置換" onClick={onReplace} />
+        {onTranslate && (
+          <>
+            <div className="w-px h-6 bg-ahme-divider mx-1" />
+            <div className="relative" ref={translateMenuRef}>
+              <button
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  if (!isTranslating) {
+                    setTranslateMenuOpen((prev) => !prev);
+                  }
+                }}
+                disabled={isTranslating}
+                className={`flex items-center gap-1 px-2 py-1 rounded transition-colors text-sm ${
+                  isTranslating
+                    ? "bg-ahme-primary-muted text-ahme-primary-text cursor-wait"
+                    : translateMenuOpen
+                      ? "bg-ahme-surface-hover text-white"
+                      : "hover:bg-ahme-surface-hover"
+                }`}
+                title={
+                  isTranslating
+                    ? "翻訳を実行中です"
+                    : "ローカルOllamaでドキュメントを翻訳（新規タブ出力）"
+                }
+                aria-haspopup="menu"
+                aria-expanded={translateMenuOpen}
+              >
+                {isTranslating ? (
+                  <Loader2 size={15} className="animate-spin text-ahme-primary-text" />
+                ) : (
+                  <span className="text-base">🌐</span>
+                )}
+                <span className="text-sm text-ahme-text-primary">
+                  {isTranslating ? "翻訳中" : "翻訳"}
+                </span>
+                {!isTranslating && (
+                  <ChevronDown
+                    size={13}
+                    className={`text-ahme-text-muted transition-transform ${
+                      translateMenuOpen ? "rotate-180" : ""
+                    }`}
+                  />
+                )}
+              </button>
+
+              {translateMenuOpen && !isTranslating && (
+                <div
+                  role="menu"
+                  className="absolute left-0 top-full mt-1 w-64 bg-ahme-surface border border-ahme-surface-border rounded-lg shadow-2xl py-1.5 z-50"
+                >
+                  <button
+                    role="menuitem"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => handleSelectTranslate("ja-to-en")}
+                    className="w-full px-3 py-2 text-left hover:bg-ahme-surface-hover transition-colors flex flex-col gap-0.5"
+                  >
+                    <span className="text-sm font-medium text-ahme-text-primary flex items-center gap-2">
+                      <span>🇯🇵 → 🇺🇸</span>
+                      <span>日本語 → 英語（英訳）</span>
+                    </span>
+                    <span className="text-[11px] text-ahme-text-muted pl-6">
+                      新規タブ [EN] に翻訳結果を出力
+                    </span>
+                  </button>
+                  <button
+                    role="menuitem"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => handleSelectTranslate("en-to-ja")}
+                    className="w-full px-3 py-2 text-left hover:bg-ahme-surface-hover transition-colors flex flex-col gap-0.5"
+                  >
+                    <span className="text-sm font-medium text-ahme-text-primary flex items-center gap-2">
+                      <span>🇺🇸 → 🇯🇵</span>
+                      <span>英語 → 日本語（和訳）</span>
+                    </span>
+                    <span className="text-[11px] text-ahme-text-muted pl-6">
+                      新規タブ [JA] に翻訳結果を出力
+                    </span>
+                  </button>
+                  <div className="border-t border-ahme-surface-border mt-1.5 pt-1.5 px-3 text-[11px] text-ahme-text-faint">
+                    選択範囲あり→選択部 / なし→全文（元タブ保護）
+                  </div>
+                </div>
+              )}
+            </div>
+          </>
+        )}
         <div className="w-px h-6 bg-ahme-divider mx-1" />
         <MenuButton icon="⚙️" label="設定" onClick={onSettings} />
         <div className="w-px h-6 bg-ahme-divider mx-1" />

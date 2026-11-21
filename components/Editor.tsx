@@ -15,6 +15,8 @@ interface EditorProps {
     showReplace?: number;
     initialScrollTop?: number;
     onScrollSave?: (scrollTop: number) => void;
+    /** 翻訳ストリーミングなど外部からの追記内容をリアルタイム同期するための値 */
+    streamedContent?: string;
 }
 
 /** AIモデルを取得（gemma3:12b優先） */
@@ -77,13 +79,54 @@ const MemoEditor = React.memo(
         showReplace,
         initialScrollTop,
         onScrollSave,
+        streamedContent,
     }: EditorProps) {
         const editorRef = useRef<any>(null);
         const monacoRef = useRef<any>(null);
         const modelRef = useRef<string>("gemma3:12b");
         const isGeneratingRef = useRef(false);
         const scrollTopRef = useRef<number>(0);
+        const streamedContentRef = useRef<string | undefined>(streamedContent);
+        streamedContentRef.current = streamedContent;
+        const isSyncingExternalRef = useRef(false);
         const editorContext = useEditorContext();
+
+        const syncExternalContent = (nextContent: string) => {
+            const editor = editorRef.current;
+            const monaco = monacoRef.current;
+            if (!editor || !monaco) return;
+            const model = editor.getModel();
+            if (!model) return;
+
+            const currentValue = model.getValue();
+            if (currentValue === nextContent) return;
+
+            isSyncingExternalRef.current = true;
+            try {
+                if (nextContent.startsWith(currentValue)) {
+                    const delta = nextContent.slice(currentValue.length);
+                    const lastLine = model.getLineCount();
+                    const lastCol = model.getLineMaxColumn(lastLine);
+                    model.applyEdits([
+                        {
+                            range: new monaco.Range(lastLine, lastCol, lastLine, lastCol),
+                            text: delta,
+                        },
+                    ]);
+                } else {
+                    model.setValue(nextContent);
+                }
+                editor.revealLine(model.getLineCount());
+            } finally {
+                isSyncingExternalRef.current = false;
+            }
+        };
+
+        useEffect(() => {
+            if (streamedContent !== undefined) {
+                syncExternalContent(streamedContent);
+            }
+        }, [streamedContent]);
 
         useEffect(() => {
             getDefaultModel().then((m) => { modelRef.current = m; });
@@ -135,6 +178,11 @@ const MemoEditor = React.memo(
             editorContext.registerEditor(editor, monaco);
 
             editor.focus();
+
+            // マウント完了前にストリーミングが届いていた場合に最新内容を同期
+            if (streamedContentRef.current !== undefined) {
+                syncExternalContent(streamedContentRef.current);
+            }
 
             // スクロール位置の復元（レイアウト完了を待ってリトライ）
             if (initialScrollTop && initialScrollTop > 0) {
@@ -340,6 +388,7 @@ const MemoEditor = React.memo(
         }, []);
 
         const handleEditorChange = (value: string | undefined) => {
+            if (isSyncingExternalRef.current) return;
             if (value !== undefined) onChange(value);
         };
 
@@ -403,7 +452,8 @@ const MemoEditor = React.memo(
             prevProps.settings.wordWrap === nextProps.settings.wordWrap &&
             prevProps.settings.tabSize === nextProps.settings.tabSize &&
             prevProps.settings.theme === nextProps.settings.theme &&
-            prevProps.initialScrollTop === nextProps.initialScrollTop
+            prevProps.initialScrollTop === nextProps.initialScrollTop &&
+            prevProps.streamedContent === nextProps.streamedContent
         );
     }
 );
