@@ -1,17 +1,33 @@
 #!/bin/bash
+set -euo pipefail
 
-# デバッグ用ログ（無事に起動できたらこの行は後で消してOKです）
-exec > /tmp/ahme-boot.log 2>&1
+APP_DIR="/mnt/SSD4TB/projects/ahme"
+LOG_DIR="${HOME}/.config/ahme"
+LOG_FILE="${LOG_DIR}/boot.log"
 
-# 1. fnmへのパスを通す
-export PATH="/home/raregroove/.local/share/fnm:$PATH"
+mkdir -p "$LOG_DIR"
 
-# 2. 【ここが解決の鍵】fnmに明示的にbashであることを伝えて初期化する
-eval "$(fnm env --shell bash)"
+# ログ肥大化防止（1MB 超でローテーション）
+if [ -f "$LOG_FILE" ] && [ "$(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+    mv -f "$LOG_FILE" "${LOG_FILE}.old" 2>/dev/null || true
+fi
 
-# 3. OSから受け取ったファイルパスを記憶
-export AHME_OPEN_FILE="$1"
+# 1. Node.js (fnm default alias) を直接 PATH に追加（fnm env のオーバーヘッドを回避）
+if [ -d "${HOME}/.local/share/fnm/aliases/default/bin" ]; then
+    export PATH="${HOME}/.local/share/fnm/aliases/default/bin:${PATH}"
+elif [ -d "${HOME}/.local/share/fnm" ]; then
+    export PATH="${HOME}/.local/share/fnm:${PATH}"
+    eval "$(fnm env --shell bash)"
+fi
 
-# 4. ディレクトリ移動と起動
-cd /mnt/SSD4TB/projects/ahme
-npm run start:all
+cd "$APP_DIR"
+
+# 2. Electron を直接起動（npm / concurrently / wait-on を排除）
+#    - 既存インスタンス起動中: requestSingleInstanceLock 経由でファイル転送し即 exit 0
+#    - 初回起動時: main.js が Next.js サーバーを起動・監視・終了時に確実停止
+ELECTRON_BIN="${APP_DIR}/node_modules/electron/dist/electron"
+if [ -x "$ELECTRON_BIN" ]; then
+    exec "$ELECTRON_BIN" "$APP_DIR" --no-sandbox -- "$@" >> "$LOG_FILE" 2>&1
+else
+    exec "${APP_DIR}/node_modules/.bin/electron" "$APP_DIR" --no-sandbox -- "$@" >> "$LOG_FILE" 2>&1
+fi

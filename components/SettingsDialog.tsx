@@ -34,35 +34,53 @@ const selectClassName =
     inputClassName +
     " appearance-none [&>option]:bg-ahme-dialog-input [&>option]:text-ahme-dialog-title";
 
-/** 設定ダイアログ（全ラベル日本語） */
-export default function SettingsDialog({
-    isOpen,
+function clampInt(value: number, min: number, max: number, fallback: number): number {
+    if (!Number.isFinite(value)) return fallback;
+    return Math.max(min, Math.min(max, Math.round(value)));
+}
+
+/** 設定ダイアログ本体（開くたびにマウントされ初期値を同期） */
+function SettingsDialogModal({
     settings,
     onClose,
     onSave,
-}: SettingsDialogProps) {
+}: Omit<SettingsDialogProps, "isOpen">) {
     const [localSettings, setLocalSettings] = useState<AppSettings>(settings);
 
-    // 開いた時に設定を同期
     useEffect(() => {
-        if (isOpen) setLocalSettings(settings);
-    }, [isOpen, settings]);
-
-    if (!isOpen) return null;
+        const handleKeyDown = (e: KeyboardEvent) => {
+            if (e.key === "Escape") {
+                e.preventDefault();
+                onClose();
+            }
+        };
+        window.addEventListener("keydown", handleKeyDown);
+        return () => window.removeEventListener("keydown", handleKeyDown);
+    }, [onClose]);
 
     const handleSave = () => {
-        onSave(localSettings);
+        onSave({
+            ...localSettings,
+            fontSize: clampInt(localSettings.fontSize, 10, 32, DEFAULT_SETTINGS.fontSize),
+            tabSize: clampInt(localSettings.tabSize, 2, 8, DEFAULT_SETTINGS.tabSize),
+        });
         onClose();
     };
 
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-            <div className="bg-ahme-dialog border border-ahme-dialog-border rounded-lg shadow-2xl w-[420px] p-6">
+        <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
+            onClick={onClose}
+        >
+            <div
+                className="bg-ahme-dialog border border-ahme-dialog-border rounded-lg shadow-2xl w-[420px] p-6"
+                onClick={(e) => e.stopPropagation()}
+            >
                 <h2 className="text-lg font-bold text-ahme-dialog-title mb-4">⚙️ 設定</h2>
 
                 {/* フォントサイズ */}
                 <div className="mb-4">
-                    <label className="block text-sm text-ahme-text-secondary mb-1">フォントサイズ</label>
+                    <label className="block text-sm text-ahme-text-secondary mb-1">フォントサイズ (10〜32)</label>
                     <input
                         type="number"
                         min={10}
@@ -118,7 +136,7 @@ export default function SettingsDialog({
 
                 {/* タブサイズ */}
                 <div className="mb-6">
-                    <label className="block text-sm text-ahme-text-secondary mb-1">タブサイズ</label>
+                    <label className="block text-sm text-ahme-text-secondary mb-1">タブサイズ (2〜8)</label>
                     <input
                         type="number"
                         min={2}
@@ -149,4 +167,15 @@ export default function SettingsDialog({
             </div>
         </div>
     );
+}
+
+/** 設定ダイアログ（全ラベル日本語） */
+export default function SettingsDialog({
+    isOpen,
+    settings,
+    onClose,
+    onSave,
+}: SettingsDialogProps) {
+    if (!isOpen) return null;
+    return <SettingsDialogModal settings={settings} onClose={onClose} onSave={onSave} />;
 }

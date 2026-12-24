@@ -1,9 +1,18 @@
 "use client";
 
 import React, { useRef, useEffect } from "react";
-import Editor, { OnMount } from "@monaco-editor/react";
+import Editor, { loader, OnMount } from "@monaco-editor/react";
+import type * as MonacoNS from "monaco-editor";
 import type { AppSettings } from "./SettingsDialog";
 import { useEditorContext } from "./EditorContext";
+
+// オフライン完結＆起動高速化のためローカル配信の Monaco Assets を使用
+if (typeof window !== "undefined") {
+    loader.config({ paths: { vs: "/monaco/vs" } });
+}
+
+type MonacoEditorInstance = MonacoNS.editor.IStandaloneCodeEditor;
+type MonacoApi = typeof MonacoNS;
 
 interface EditorProps {
     defaultValue: string;
@@ -17,6 +26,10 @@ interface EditorProps {
     onScrollSave?: (scrollTop: number) => void;
     /** 翻訳ストリーミングなど外部からの追記内容をリアルタイム同期するための値 */
     streamedContent?: string;
+    /** 外部同期時に末尾へ自動スクロールするか（ストリーミング時のみ true） */
+    autoScrollStream?: boolean;
+    /** AI パネルで選択中のモデル名（Ctrl+M AI補完と同期） */
+    selectedAiModel?: string;
 }
 
 /** AIモデルを取得（gemma3:12b優先） */
@@ -26,7 +39,7 @@ async function getDefaultModel(): Promise<string> {
         if (!res.ok) return "gemma3:12b";
         const data = await res.json();
         if (data.models && Array.isArray(data.models) && data.models.length > 0) {
-            const gemma = data.models.find((m: string) => m.includes("gemma3:12b"));
+            const gemma = (data.models as string[]).find((m) => m.includes("gemma3:12b"));
             return gemma || data.models[0];
         }
     } catch { /* ignore */ }
@@ -65,6 +78,20 @@ async function requestAiCompletion(selectedText: string, model: string): Promise
     throw new Error("レスポンスから内容を取得できませんでした");
 }
 
+function isFocusedInExternalEditable(): boolean {
+    const active = document.activeElement;
+    if (!active) return false;
+    const tag = active.tagName.toLowerCase();
+    const isEditable =
+        tag === "input" ||
+        tag === "textarea" ||
+        (active instanceof HTMLElement && active.isContentEditable);
+    if (!isEditable) return false;
+    // Monaco 内部の入力要素（.monaco-editor .inputarea 等）ではなく、外部入力欄か判定
+    // ※ 検索ウィジェット内 input もネイティブ undo が適切なので inputarea 以外を外部扱いとする
+    return !active.classList.contains("inputarea");
+}
+
 /**
  * AHME 高機能エディタ (Electron版)
  */
@@ -80,21 +107,35 @@ const MemoEditor = React.memo(
         initialScrollTop,
         onScrollSave,
         streamedContent,
+        autoScrollStream = false,
+        selectedAiModel,
     }: EditorProps) {
-        const editorRef = useRef<any>(null);
-        const monacoRef = useRef<any>(null);
-        const modelRef = useRef<string>("gemma3:12b");
+        const editorRef = useRef<MonacoEditorInstance | null>(null);
+        const monacoRef = useRef<MonacoApi | null>(null);
+        const isDisposedRef = useRef(false);
+        const modelRef = useRef<string>(selectedAiModel || "gemma3:12b");
         const isGeneratingRef = useRef(false);
-        const scrollTopRef = useRef<number>(0);
+        const scrollTopRef = useRef<number>(initialScrollTop ?? 0);
+        const hasScrolledRef = useRef(false);
+        const onScrollSaveRef = useRef(onScrollSave);
+        onScrollSaveRef.current = onScrollSave;
         const streamedContentRef = useRef<string | undefined>(streamedContent);
         streamedContentRef.current = streamedContent;
+        const autoScrollStreamRef = useRef<boolean>(autoScrollStream);
+        autoScrollStreamRef.current = autoScrollStream;
         const isSyncingExternalRef = useRef(false);
         const editorContext = useEditorContext();
+
+        useEffect(() => {
+            if (selectedAiModel) {
+                modelRef.current = selectedAiModel;
+            }
+        }, [selectedAiModel]);
 
         const syncExternalContent = (nextContent: string) => {
             const editor = editorRef.current;
             const monaco = monacoRef.current;
-            if (!editor || !monaco) return;
+            if (!editor || !monaco || isDisposedRef.current) return;
             const model = editor.getModel();
             if (!model) return;
 
@@ -116,7 +157,9 @@ const MemoEditor = React.memo(
                 } else {
                     model.setValue(nextContent);
                 }
-                editor.revealLine(model.getLineCount());
+                if (autoScrollStreamRef.current) {
+                    editor.revealLine(model.getLineCount());
+                }
             } finally {
                 isSyncingExternalRef.current = false;
             }
@@ -129,50 +172,68 @@ const MemoEditor = React.memo(
         }, [streamedContent]);
 
         useEffect(() => {
-            getDefaultModel().then((m) => { modelRef.current = m; });
-        }, []);
+            if (!selectedAiModel) {
+                getDefaultModel().then((m) => {
+                    if (!selectedAiModel) {
+                        modelRef.current = m;
+                    }
+                });
+            }
+        }, [selectedAiModel]);
 
         // --- Electron メニューからの Undo / Redo リスナー ---
         useEffect(() => {
-            const api = (window as any).electronAPI;
+            const api = window.electronAPI;
             if (!api || !api.on) return;
 
-            const unsubUndo = api.on('menu:undo', () => {
-                if (editorRef.current) {
-                    editorRef.current.trigger('source', 'undo', null);
+            const unsubUndo = api.on("menu:undo", () => {
+                if (isFocusedInExternalEditable()) {
+                    document.execCommand("undo");
+                    return;
+                }
+                if (editorRef.current && !isDisposedRef.current) {
+                    editorRef.current.trigger("source", "undo", null);
                     editorRef.current.focus();
                 }
             });
 
-            const unsubRedo = api.on('menu:redo', () => {
-                if (editorRef.current) {
-                    editorRef.current.trigger('source', 'redo', null);
+            const unsubRedo = api.on("menu:redo", () => {
+                if (isFocusedInExternalEditable()) {
+                    document.execCommand("redo");
+                    return;
+                }
+                if (editorRef.current && !isDisposedRef.current) {
+                    editorRef.current.trigger("source", "redo", null);
                     editorRef.current.focus();
                 }
             });
 
             return () => {
-                if (unsubUndo) unsubUndo();
-                if (unsubRedo) unsubRedo();
+                unsubUndo();
+                unsubRedo();
             };
         }, []);
-        // ----------------------------------------------------
 
         useEffect(() => {
-            if (editorRef.current && showSearch) {
-                editorRef.current.getAction("actions.find").run();
+            if (editorRef.current && !isDisposedRef.current && showSearch) {
+                editorRef.current.getAction("actions.find")?.run();
             }
         }, [showSearch]);
 
         useEffect(() => {
-            if (editorRef.current && showReplace) {
-                editorRef.current.trigger('keyboard', 'editor.action.startFindReplaceAction', {});
+            if (editorRef.current && !isDisposedRef.current && showReplace) {
+                editorRef.current.trigger("keyboard", "editor.action.startFindReplaceAction", {});
             }
         }, [showReplace]);
 
         const handleEditorDidMount: OnMount = (editor, monaco) => {
+            isDisposedRef.current = false;
             editorRef.current = editor;
             monacoRef.current = monaco;
+
+            editor.onDidDispose(() => {
+                isDisposedRef.current = true;
+            });
 
             // Context にエディタを登録（CSS注入も含む）
             editorContext.registerEditor(editor, monaco);
@@ -188,6 +249,7 @@ const MemoEditor = React.memo(
             if (initialScrollTop && initialScrollTop > 0) {
                 let retries = 0;
                 const tryRestore = () => {
+                    if (isDisposedRef.current) return;
                     const contentHeight = editor.getScrollHeight();
                     if (contentHeight > editor.getLayoutInfo().height && retries < 10) {
                         editor.setScrollTop(initialScrollTop);
@@ -199,8 +261,9 @@ const MemoEditor = React.memo(
                 setTimeout(tryRestore, 100);
             }
 
-            // スクロール位置の追跡
-            editor.onDidScrollChange((e: any) => {
+            // スクロール位置の追跡（0 への復帰も正しく記録）
+            editor.onDidScrollChange((e) => {
+                hasScrolledRef.current = true;
                 scrollTopRef.current = e.scrollTop;
             });
 
@@ -214,17 +277,17 @@ const MemoEditor = React.memo(
                 label: "🔍 Google検索",
                 contextMenuGroupId: "navigation",
                 contextMenuOrder: 1.5,
-                run: (ed: any) => {
+                run: (ed) => {
                     const selection = ed.getSelection();
                     if (!selection) return;
                     const text = ed.getModel()?.getValueInRange(selection);
                     if (text && text.trim().length > 0) {
                         const url = `https://www.google.com/search?q=${encodeURIComponent(text.trim())}`;
-                        const api = (window as any).electronAPI;
+                        const api = window.electronAPI;
                         if (api?.openExternal) {
                             api.openExternal(url);
                         } else {
-                            window.open(url, '_blank');
+                            window.open(url, "_blank");
                         }
                     }
                 }
@@ -234,39 +297,38 @@ const MemoEditor = React.memo(
             editor.addAction({
                 id: "force-paste-action",
                 label: "📋 貼り付け",
-                // keybindings を削除したので、キーボード操作は標準機能に譲ります
                 contextMenuGroupId: "9_cutcopypaste",
                 contextMenuOrder: 1,
-                run: async (ed: any) => {
+                run: async (ed) => {
                     try {
-                        // ブラウザの Clipboard API を使ってテキストを読み取る
                         const text = await navigator.clipboard.readText();
                         if (!text) return;
 
                         const selection = ed.getSelection();
                         if (!selection) return;
 
-                        // 履歴に残るように executeEdits で挿入
+                        // 選択置換時は startLineNumber / startColumn を基準にカーソル位置を算出
+                        const startLine = selection.startLineNumber;
+                        const startCol = selection.startColumn;
+
                         ed.executeEdits("context-paste", [{
                             range: selection,
-                            text: text,
+                            text,
                             forceMoveMarkers: true,
                         }]);
 
-                        // カーソルを最後尾へ
+                        const lines = text.split("\n");
                         const newPosition = {
-                            lineNumber: selection.endLineNumber + (text.split('\n').length - 1),
-                            column: text.includes('\n') 
-                                ? text.split('\n').pop()!.length + 1 
-                                : selection.endColumn + text.length
+                            lineNumber: startLine + (lines.length - 1),
+                            column: lines.length > 1
+                                ? lines[lines.length - 1].length + 1
+                                : startCol + text.length,
                         };
                         ed.setPosition(newPosition);
                         ed.focus();
-
                     } catch (err) {
                         console.error("クリップボードの読み取りに失敗しました:", err);
-                        // セキュリティ制限で読めなかった場合のフォールバック
-                        ed.trigger('source', 'editor.action.clipboardPasteAction', null);
+                        ed.trigger("source", "editor.action.clipboardPasteAction", null);
                     }
                 }
             });
@@ -282,8 +344,8 @@ const MemoEditor = React.memo(
                 contextMenuOrder: 0,
                 precondition: undefined,
 
-                run: async (ed: any) => {
-                    if (isGeneratingRef.current) return;
+                run: async (ed) => {
+                    if (isGeneratingRef.current || isDisposedRef.current) return;
 
                     editorContext.cleanupAiUI();
 
@@ -303,10 +365,15 @@ const MemoEditor = React.memo(
                     isGeneratingRef.current = true;
 
                     const endPos = selection.isEmpty()
-                        ? ed.getPosition()!
+                        ? ed.getPosition()
                         : selection.getEndPosition();
+                    if (!endPos) {
+                        isGeneratingRef.current = false;
+                        return;
+                    }
 
-                    const placeholder = "\n[✨ AI生成中...]";
+                    const placeholderToken = "[✨ AI生成中...]";
+                    const placeholder = `\n${placeholderToken}`;
                     const placeholderRange = new monaco.Range(
                         endPos.lineNumber, endPos.column,
                         endPos.lineNumber, endPos.column
@@ -320,52 +387,52 @@ const MemoEditor = React.memo(
 
                     try {
                         const result = await requestAiCompletion(selectedText, modelRef.current);
+                        if (isDisposedRef.current) return;
                         const resultText = result.trim();
 
                         const model = ed.getModel();
-                        if (model) {
+                        if (model && !model.isDisposed()) {
                             const fullText = model.getValue();
-                            const phIdx = fullText.indexOf("[✨ AI生成中...]");
+                            const phIdx = fullText.indexOf(placeholderToken);
                             if (phIdx !== -1) {
                                 const phPos = model.getPositionAt(phIdx);
-                                const phEndPos = model.getPositionAt(phIdx + "[✨ AI生成中...]".length);
+                                const phEndPos = model.getPositionAt(phIdx + placeholderToken.length);
                                 const phRange = new monaco.Range(
                                     phPos.lineNumber, phPos.column,
                                     phEndPos.lineNumber, phEndPos.column
                                 );
 
-                                // プレースホルダーを削除
                                 ed.executeEdits("ai-completion-clear", [{
                                     range: phRange,
                                     text: "",
                                     forceMoveMarkers: true,
                                 }]);
 
-                                // カーソルをプレースホルダー位置にセット
                                 ed.setPosition({
                                     lineNumber: phPos.lineNumber,
                                     column: phPos.column,
                                 });
 
-                                // Context の insertWithHighlight で挿入 + ハイライト + 確定/破棄UI
                                 editorContext.insertWithHighlight(resultText);
                             }
                         }
-                    } catch (err: any) {
+                    } catch (err: unknown) {
+                        if (isDisposedRef.current) return;
+                        const errMsg = err instanceof Error ? err.message : String(err);
                         const model = ed.getModel();
-                        if (model) {
+                        if (model && !model.isDisposed()) {
                             const fullText = model.getValue();
-                            const phIdx = fullText.indexOf("[✨ AI生成中...]");
+                            const phIdx = fullText.indexOf(placeholderToken);
                             if (phIdx !== -1) {
                                 const phPos = model.getPositionAt(phIdx);
-                                const phEndPos = model.getPositionAt(phIdx + "[✨ AI生成中...]".length);
+                                const phEndPos = model.getPositionAt(phIdx + placeholderToken.length);
                                 const phRange = new monaco.Range(
                                     phPos.lineNumber, phPos.column,
                                     phEndPos.lineNumber, phEndPos.column
                                 );
                                 ed.executeEdits("ai-completion-error", [{
                                     range: phRange,
-                                    text: `[AI Error: ${err.message}]`,
+                                    text: `[AI Error: ${errMsg}]`,
                                     forceMoveMarkers: true,
                                 }]);
                             }
@@ -378,11 +445,11 @@ const MemoEditor = React.memo(
             });
         };
 
-        // アンマウント時にスクロール位置を保存
+        // アンマウント時にスクロール位置を保存（0への復帰も含めて反映）
         useEffect(() => {
             return () => {
-                if (onScrollSave && scrollTopRef.current > 0) {
-                    onScrollSave(scrollTopRef.current);
+                if (hasScrolledRef.current && onScrollSaveRef.current) {
+                    onScrollSaveRef.current(scrollTopRef.current);
                 }
             };
         }, []);
@@ -392,13 +459,11 @@ const MemoEditor = React.memo(
             if (value !== undefined) onChange(value);
         };
 
-        // カスタムテーマ名 → Monaco が理解できるベーステーマにマッピング
-        // 実際の色はCSSオーバーライド (globals.css) で制御
         const monacoTheme = (() => {
             switch (settings.theme) {
                 case "vs": return "vs";
                 case "hc-black": return "hc-black";
-                default: return "vs-dark"; // AHME, aurora, ember, sakura → vs-dark ベース
+                default: return "vs-dark";
             }
         })();
 
@@ -415,7 +480,7 @@ const MemoEditor = React.memo(
                     options={{
                         fontSize: settings.fontSize,
                         tabSize: settings.tabSize,
-                        wordWrap: settings.wordWrap as any,
+                        wordWrap: settings.wordWrap,
                         minimap: { enabled: false },
                         scrollBeyondLastLine: false,
                         automaticLayout: true,
@@ -431,7 +496,6 @@ const MemoEditor = React.memo(
                             vertical: "visible",
                             horizontal: "visible",
                         },
-                        // 視覚ノイズ軽減: 同じ単語の自動ハイライト等を無効化
                         selectionHighlight: false,
                         occurrencesHighlight: "off",
                         overviewRulerBorder: false,
@@ -453,7 +517,9 @@ const MemoEditor = React.memo(
             prevProps.settings.tabSize === nextProps.settings.tabSize &&
             prevProps.settings.theme === nextProps.settings.theme &&
             prevProps.initialScrollTop === nextProps.initialScrollTop &&
-            prevProps.streamedContent === nextProps.streamedContent
+            prevProps.streamedContent === nextProps.streamedContent &&
+            prevProps.autoScrollStream === nextProps.autoScrollStream &&
+            prevProps.selectedAiModel === nextProps.selectedAiModel
         );
     }
 );

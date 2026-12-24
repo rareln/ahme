@@ -919,8 +919,8 @@ export async function translateChunkWithRepair({
         retried: true,
         usedFallbackModel: usedModel === fallbackModel,
       };
-    } catch (err: any) {
-      if (err?.name === "AbortError" || signal.aborted) {
+    } catch (err: unknown) {
+      if ((err instanceof Error && err.name === "AbortError") || signal.aborted) {
         throw err;
       }
       console.warn(

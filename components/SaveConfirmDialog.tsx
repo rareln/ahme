@@ -26,6 +26,7 @@ export default function SaveConfirmDialog({
         if (!isOpen) return;
 
         const handleKeyDown = (e: KeyboardEvent) => {
+            if (e.ctrlKey || e.metaKey || e.altKey) return;
             const key = e.key.toLowerCase();
             if (key === "s") {
                 e.preventDefault();

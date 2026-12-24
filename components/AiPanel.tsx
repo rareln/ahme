@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useRef, useEffect, useMemo, useCallback } from "react";
-import { Send, Bot, User, Trash2, ChevronDown, AlertCircle, RefreshCw, Paperclip, X, FileText, Loader2, Globe, Image as ImageIcon, Menu, Settings2 } from "lucide-react";
+import { Send, Bot, User, Trash2, ChevronDown, AlertCircle, RefreshCw, Paperclip, X, FileText, Loader2, Globe, Menu, Settings2 } from "lucide-react";
 import { useEditorContext } from "./EditorContext";
 import { APP_INFO } from "./config/constants";
 import AiAssistantDialog, { getEffectivePrompt } from "./AiAssistantDialog";
@@ -128,16 +128,27 @@ function parseMessageContent(content: string): ContentBlock[] {
     return blocks;
 }
 
+function getErrorMessage(error: unknown): string {
+    if (error instanceof Error) return error.message;
+    return String(error);
+}
+
+interface SearchResultItem {
+    title: string;
+    url: string;
+    content: string;
+}
+
 const URL_REGEX = /(https?:\/\/[^\s<>()"']+)/g;
 
-function renderTextWithLinks(text: string, fontSize: number): React.ReactNode[] {
+function renderTextWithLinks(text: string): React.ReactNode[] {
     const parts = text.split(URL_REGEX);
     return parts.map((part, i) => {
         if (URL_REGEX.test(part)) {
             URL_REGEX.lastIndex = 0;
             const handleClick = (e: React.MouseEvent) => {
                 e.preventDefault();
-                const api = (window as any).electronAPI;
+                const api = window.electronAPI;
                 if (api?.openExternal) {
                     api.openExternal(part);
                 } else {
@@ -238,7 +249,7 @@ function MessageContent({
                         className="text-ahme-text-primary leading-relaxed whitespace-pre-wrap"
                         style={{ fontSize: `${fontSize}px` }}
                     >
-                        {renderTextWithLinks(block.content, fontSize)}
+                        {renderTextWithLinks(block.content)}
                     </div>
                 )
             )}
@@ -271,12 +282,18 @@ function SelectionInsertButton({ containerRef }: { containerRef: React.RefObject
         if (rect.width === 0 || rect.height === 0) return;
 
         setSelectedText(text);
-        setPosition({
-            x: rect.left + (rect.width / 2) - 60,
-            y: rect.top - 40,
-        });
+        const buttonWidth = 136;
+        const buttonHeight = 36;
+        const clampedX = Math.max(
+            8,
+            Math.min(rect.left + rect.width / 2 - buttonWidth / 2, window.innerWidth - buttonWidth - 8)
+        );
+        const clampedY = rect.top - buttonHeight - 6 >= 8
+            ? rect.top - buttonHeight - 6
+            : Math.min(rect.bottom + 6, window.innerHeight - buttonHeight - 8);
+        setPosition({ x: clampedX, y: clampedY });
         setVisible(true);
-    }, []);
+    }, [containerRef]);
 
     useEffect(() => {
         const handleDocumentMouseUp = (e: MouseEvent) => {
@@ -284,7 +301,7 @@ function SelectionInsertButton({ containerRef }: { containerRef: React.RefObject
             setTimeout(updateVisibility, 10);
         };
 
-        const handleDocumentMouseDown = (e: MouseEvent) => {
+        const handleDocumentMouseDown = () => {
             setTimeout(() => {
                 const sel = window.getSelection();
                 if (!sel || sel.isCollapsed) {
@@ -429,14 +446,15 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
     });
     const [isSidebarOpen, setIsSidebarOpen] = useState(false);
     const [isAssistantDialogOpen, setIsAssistantDialogOpen] = useState(false);
-    const [promptVersion, setPromptVersion] = useState(0);
+    const selectedModelRef = useRef(selectedModel);
+    selectedModelRef.current = selectedModel;
 
     const loadHistory = useCallback(async () => {
         try {
-            const api = (window as any).electronAPI;
+            const api = window.electronAPI;
             if (api?.loadChatHistory) {
                 const data = await api.loadChatHistory();
-                setHistoryList(data || []);
+                setHistoryList(Array.isArray(data) ? (data as ChatHistory[]) : []);
             }
         } catch (err) {
             console.error("[AiPanel] Failed to load chat history:", err);
@@ -445,7 +463,7 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
 
     const saveHistory = useCallback(async (list: ChatHistory[]) => {
         try {
-            const api = (window as any).electronAPI;
+            const api = window.electronAPI;
             if (api?.saveChatHistory) {
                 await api.saveChatHistory(list);
             }
@@ -454,37 +472,46 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
         }
     }, []);
 
+    const upsertAndSaveHistory = useCallback(
+        (chatId: string, chatMessages: Message[], relatedPath: string | null) => {
+            if (chatMessages.length === 0) return;
+            setHistoryList((prev) => {
+                const existingIdx = prev.findIndex((h) => h.id === chatId);
+                const newList = [...prev];
+                const existing = existingIdx >= 0 ? prev[existingIdx] : null;
+                const newEntry: ChatHistory = {
+                    id: chatId,
+                    title: existing ? existing.title : "新しいチャット",
+                    updatedAt: new Date().toISOString(),
+                    relatedFilePath: existing ? existing.relatedFilePath : relatedPath,
+                    messages: [...chatMessages],
+                };
+                if (existingIdx >= 0) {
+                    newList[existingIdx] = newEntry;
+                } else {
+                    newList.unshift(newEntry);
+                }
+                void saveHistory(newList);
+                return newList;
+            });
+        },
+        [saveHistory]
+    );
+
     useEffect(() => {
         loadHistory();
     }, [loadHistory]);
 
     useEffect(() => {
-        if (messages.length === 0) return;
-
-        setHistoryList(prev => {
-            const existingIdx = prev.findIndex(h => h.id === currentChatId);
-            let newList = [...prev];
-
-            const newEntry: ChatHistory = {
-                id: currentChatId,
-                title: existingIdx >= 0 ? prev[existingIdx].title : "新しいチャット",
-                updatedAt: new Date().toISOString(),
-                relatedFilePath: currentFilePath || null,
-                messages: [...messages],
-            };
-
-            if (existingIdx >= 0) {
-                newList[existingIdx] = newEntry;
-            } else {
-                newList.unshift(newEntry);
+        return () => {
+            if (abortControllerRef.current) {
+                abortControllerRef.current.abort();
+                abortControllerRef.current = null;
             }
+        };
+    }, []);
 
-            saveHistory(newList);
-            return newList;
-        });
-    }, [messages, currentChatId, currentFilePath, saveHistory]);
-
-    const generateTitleBackground = async (chatMessages: Message[]) => {
+    const generateTitleBackground = async (targetChatId: string, chatMessages: Message[], modelToUse: string) => {
         try {
             const textToSummarize = chatMessages.map(m => `${m.role}: ${m.content}`).join("\n");
             const prompt = "以下の会話を15文字以内で要約してタイトルを付けてください。タイトルのみ出力してください。バッククォートなどの装飾は不要です。:\n\n" + textToSummarize;
@@ -493,7 +520,7 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
-                    model: selectedModel || "llama3",
+                    model: modelToUse || "llama3",
                     messages: [
                         { role: "system", content: "あなたは優秀なサマライザーです。短いタイトルのみを答えます。" },
                         { role: "user", content: prompt }
@@ -511,8 +538,8 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
                 newTitle = newTitle.replace(/[`"'*]/g, "").split("\n")[0].substring(0, 15);
                 if (newTitle) {
                     setHistoryList(prev => {
-                        const newList = prev.map(h => h.id === currentChatId ? { ...h, title: newTitle } : h);
-                        saveHistory(newList);
+                        const newList = prev.map(h => h.id === targetChatId ? { ...h, title: newTitle } : h);
+                        void saveHistory(newList);
                         return newList;
                     });
                 }
@@ -558,7 +585,7 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
         });
     }, [historyList, currentFilePath]);
 
-    const fetchModels = async () => {
+    const fetchModels = useCallback(async () => {
         setIsLoadingModels(true);
         setError(null);
         try {
@@ -577,25 +604,27 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
             const data = await response.json();
 
             if (data.models && Array.isArray(data.models) && data.models.length > 0) {
-                setAvailableModels(data.models);
-                const gemma = data.models.find((m: string) => m.includes("gemma3:12b"));
-                if (gemma) {
-                    setSelectedModel(gemma);
-                } else if (!selectedModel || !data.models.includes(selectedModel)) {
-                    setSelectedModel(data.models[0]);
+                const models = data.models as string[];
+                setAvailableModels(models);
+                const current = selectedModelRef.current;
+                if (current && models.includes(current)) {
+                    // ユーザー選択済みモデルが存在する場合は維持する
+                } else {
+                    const gemma = models.find((m) => m.includes("gemma3:12b"));
+                    setSelectedModel(gemma || models[0]);
                 }
             } else {
                 throw new Error("インストール済みのモデルが見つかりませんでした");
             }
-        } catch (err: any) {
+        } catch (err: unknown) {
             console.error("[AiPanel] Failed to fetch models:", err);
-            setError(`モデル取得エラー: ${err.message}`);
+            setError(`モデル取得エラー: ${getErrorMessage(err)}`);
         } finally {
             setIsLoadingModels(false);
         }
-    };
+    }, []);
 
-    useEffect(() => { fetchModels(); }, []);
+    useEffect(() => { fetchModels(); }, [fetchModels]);
 
     useEffect(() => {
         if (selectedModel && onSelectedModelChange) {
@@ -627,17 +656,26 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
         if (!text || text.length < 1) return;
         e.preventDefault();
         e.stopPropagation();
-        setCtxMenu({ x: e.clientX, y: e.clientY, text });
+        const menuWidth = 210;
+        const menuHeight = 110;
+        const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8));
+        const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuHeight - 8));
+        setCtxMenu({ x, y, text });
     }, []);
 
     useEffect(() => {
         if (!ctxMenu) return;
         const close = () => setCtxMenu(null);
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (e.key === "Escape") setCtxMenu(null);
+        };
         window.addEventListener('click', close);
         window.addEventListener('contextmenu', close);
+        window.addEventListener('keydown', onKeyDown);
         return () => {
             window.removeEventListener('click', close);
             window.removeEventListener('contextmenu', close);
+            window.removeEventListener('keydown', onKeyDown);
         };
     }, [ctxMenu]);
 
@@ -663,8 +701,8 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
                         size: file.size,
                     }]);
 
-                } catch (err: any) {
-                    console.error(`[AiPanel] Image resize failed: ${err.message}`);
+                } catch (err: unknown) {
+                    console.error(`[AiPanel] Image resize failed: ${getErrorMessage(err)}`);
                 }
                 continue;
             }
@@ -714,11 +752,11 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
                             : f
                     )
                 );
-            } catch (err: any) {
+            } catch (err: unknown) {
                 setAttachedFiles(prev =>
                     prev.map(f =>
                         f.id === id
-                            ? { ...f, isParsing: false, error: err.message }
+                            ? { ...f, isParsing: false, error: getErrorMessage(err) }
                             : f
                     )
                 );
@@ -789,12 +827,18 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
             },
         ];
 
+        const activeChatId = currentChatId;
+        const activeRelatedPath = currentFilePath || null;
+        const modelToUse = selectedModel || "llama3";
+
         setMessages(newMessages);
+        upsertAndSaveHistory(activeChatId, newMessages, activeRelatedPath);
         setInputValue("");
         setIsGenerating(true);
         setError(null);
 
         abortControllerRef.current = new AbortController();
+        let assistantContent = "";
 
         try {
             const systemPrompt = getEffectivePrompt("BASE");
@@ -810,14 +854,14 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
                     });
                     const searchData = await searchRes.json();
 
-                    if (!searchData.skipped && searchData.results?.length > 0) {
-                        const resultsText = searchData.results
-                            .map((r: any, i: number) => `${i + 1}. [${r.title}](${r.url})\n${r.content}`)
+                    if (!searchData.skipped && Array.isArray(searchData.results) && searchData.results.length > 0) {
+                        const resultsText = (searchData.results as SearchResultItem[])
+                            .map((r, i) => `${i + 1}. [${r.title}](${r.url})\n${r.content}`)
                             .join("\n\n");
                         searchContext = `\n\n--- Web検索結果 ---\n${searchData.answer ? `要約: ${searchData.answer}\n\n` : ""}${resultsText}\n`;
                     }
-                } catch (searchErr: any) {
-                    
+                } catch {
+                    // 検索失敗時はスキップして通常応答へフォールバック
                 } finally {
                     setIsSearching(false);
                 }
@@ -850,8 +894,13 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
                 fullContext = `以下のドキュメントの内容に基づいて回答してください。${searchContext}${attachmentContext}\n\n--- Context ---\n${editorContent}\n\n--- User Question ---\n${userText}`;
             }
 
-            const payload: any = {
-                model: selectedModel || "llama3",
+            const payload: {
+                model: string;
+                messages: { role: string; content: string }[];
+                stream: boolean;
+                images?: string[];
+            } = {
+                model: modelToUse,
                 messages: [
                     { role: "system", content: systemPrompt },
                     ...messages.map(m => ({ role: m.role, content: m.content })),
@@ -891,37 +940,56 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
             if (!response.body) throw new Error("レスポンスボディが空です");
 
             const reader = response.body.getReader();
-            const decoder = new TextDecoder();
+            const decoder = new TextDecoder("utf-8");
 
             setMessages(prev => [...prev, { role: "assistant", content: "" }]);
 
-            let assistantContent = "";
-
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                const chunk = decoder.decode(value);
-                assistantContent += chunk;
-                
-                setMessages(prev => {
-                    const next = [...prev];
-                    next[next.length - 1] = { ...next[next.length - 1], content: assistantContent };
-                    return next;
-                });
+            try {
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    const chunk = decoder.decode(value, { stream: true });
+                    if (chunk) {
+                        assistantContent += chunk;
+                        setMessages(prev => {
+                            const next = [...prev];
+                            next[next.length - 1] = { ...next[next.length - 1], content: assistantContent };
+                            return next;
+                        });
+                    }
+                }
+                const tail = decoder.decode();
+                if (tail) {
+                    assistantContent += tail;
+                    setMessages(prev => {
+                        const next = [...prev];
+                        next[next.length - 1] = { ...next[next.length - 1], content: assistantContent };
+                        return next;
+                    });
+                }
+            } finally {
+                reader.releaseLock();
             }
 
             setAttachedFiles([]);
             setAttachedImages([]);
 
-            const finalMessages = [...newMessages, { role: "assistant", content: assistantContent }];
+            const finalMessages: Message[] = [...newMessages, { role: "assistant", content: assistantContent }];
+            upsertAndSaveHistory(activeChatId, finalMessages, activeRelatedPath);
             if (finalMessages.length === 2) {
-                generateTitleBackground(finalMessages as Message[]);
+                void generateTitleBackground(activeChatId, finalMessages, modelToUse);
             }
 
-        } catch (err: any) {
-            if (err.name !== "AbortError") {
+        } catch (err: unknown) {
+            const isAbort = err instanceof Error && err.name === "AbortError";
+            if (isAbort) {
+                if (assistantContent.length > 0) {
+                    const partialMessages: Message[] = [...newMessages, { role: "assistant", content: assistantContent }];
+                    upsertAndSaveHistory(activeChatId, partialMessages, activeRelatedPath);
+                }
+            } else {
                 console.error("Chat Error:", err);
-                setError(err.message || "予期せぬエラーが発生しました。");
+                setError(getErrorMessage(err) || "予期せぬエラーが発生しました。");
             }
         } finally {
             setIsGenerating(false);
@@ -1170,7 +1238,7 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
                         className="w-full px-4 py-2 text-left text-sm text-ahme-text-primary hover:bg-ahme-surface-hover transition-colors flex items-center gap-2.5"
                         onClick={() => {
                             const url = `https://www.google.com/search?q=${encodeURIComponent(ctxMenu.text)}`;
-                            const api = (window as any).electronAPI;
+                            const api = window.electronAPI;
                             if (api?.openExternal) {
                                 api.openExternal(url);
                             } else {
@@ -1222,6 +1290,7 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
                                 key={img.id}
                                 className="relative group flex items-center gap-1.5 pl-1 pr-1 py-1 rounded-md text-[11px] border bg-ahme-image-chip border-ahme-image-chip-border text-ahme-image-chip-text"
                             >
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
                                 <img
                                     src={img.preview}
                                     alt={img.name}
@@ -1259,7 +1328,7 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
                         }}
                         onContextMenu={(e) => {
                             e.preventDefault();
-                            const api = (window as any).electronAPI;
+                            const api = window.electronAPI;
                             if (api && api.showContextMenu) {
                                 api.showContextMenu();
                             }
@@ -1333,7 +1402,6 @@ export default function AiPanel({ editorContent, currentFilePath, onSelectedMode
             <AiAssistantDialog
                 isOpen={isAssistantDialogOpen}
                 onClose={() => setIsAssistantDialogOpen(false)}
-                onPromptsChanged={() => setPromptVersion(v => v + 1)}
             />
         </div >
     );

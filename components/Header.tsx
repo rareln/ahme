@@ -137,13 +137,13 @@ export default function Header({
         )}
         <div className="w-px h-6 bg-ahme-divider mx-1" />
         
-        {/* ★ 追加: 検索の左側に 元に戻す / やり直し ボタンを配置 */}
-        <MenuButton icon="↩️" label="元に戻す" onClick={handleUndo} />
-        <MenuButton icon="↪️" label="やり直し" onClick={handleRedo} />
+        {/* ★ 追加: 検索の左側に 元に戻す / やり直し ボタンを配置（アイコンのみ） */}
+        <MenuButton icon="↩️" label="元に戻す" onClick={handleUndo} iconOnly />
+        <MenuButton icon="↪️" label="やり直し" onClick={handleRedo} iconOnly />
         <div className="w-px h-6 bg-ahme-divider mx-1" />
 
-        <MenuButton icon="🔍" label="検索" onClick={onSearch} />
-        <MenuButton icon="🔄" label="置換" onClick={onReplace} />
+        <MenuButton icon="🔍" label="検索" onClick={onSearch} iconOnly />
+        <MenuButton icon="🔄" label="置換" onClick={onReplace} iconOnly />
         {(onTranslate || onGenerateVideoPrompt) && (
           <div className="w-px h-6 bg-ahme-divider mx-1" />
         )}
@@ -174,6 +174,7 @@ export default function Header({
                     ? "他のAI処理を実行中です"
                     : "ローカルOllamaでドキュメントを翻訳（新規タブ出力）"
               }
+              aria-label={isTranslating ? "翻訳中" : "翻訳"}
               aria-haspopup="menu"
               aria-expanded={translateMenuOpen}
             >
@@ -182,9 +183,6 @@ export default function Header({
               ) : (
                 <span className="text-base">🌐</span>
               )}
-              <span className="text-sm text-ahme-text-primary">
-                {isTranslating ? "翻訳中" : "翻訳"}
-              </span>
               {!isTranslating && (
                 <ChevronDown
                   size={13}
@@ -262,6 +260,7 @@ export default function Header({
                     ? "他のAI処理を実行中です"
                     : "Minimax / Hailuo AI H3 向け動画プロンプトをローカルOllamaで生成"
               }
+              aria-label={isGeneratingVideoPrompt ? "動画生成中" : "動画プロンプト"}
               aria-haspopup="menu"
               aria-expanded={videoMenuOpen}
             >
@@ -270,9 +269,6 @@ export default function Header({
               ) : (
                 <span className="text-base">🎬</span>
               )}
-              <span className="text-sm text-ahme-text-primary">
-                {isGeneratingVideoPrompt ? "動画生成中" : "動画プロンプト"}
-              </span>
               {!isGeneratingVideoPrompt && (
                 <ChevronDown
                   size={13}
@@ -318,7 +314,7 @@ export default function Header({
           </div>
         )}
         <div className="w-px h-6 bg-ahme-divider mx-1" />
-        <MenuButton icon="⚙️" label="設定" onClick={onSettings} />
+        <MenuButton icon="⚙️" label="設定" onClick={onSettings} iconOnly />
         <div className="w-px h-6 bg-ahme-divider mx-1" />
         <div className="flex items-center gap-0.5 text-sm">
           <button
@@ -366,19 +362,22 @@ function MenuButton({
   icon,
   label,
   onClick,
+  iconOnly = false,
 }: {
   icon: string;
   label: string;
   onClick: () => void;
+  iconOnly?: boolean;
 }) {
   return (
     <button
       onClick={onClick}
       className="flex items-center gap-1 px-2 py-1 rounded hover:bg-ahme-surface-hover transition-colors text-sm"
       title={label}
+      aria-label={label}
     >
       <span className="text-base">{icon}</span>
-      <span className="text-sm text-ahme-text-primary">{label}</span>
+      {!iconOnly && <span className="text-sm text-ahme-text-primary">{label}</span>}
     </button>
   );
 }

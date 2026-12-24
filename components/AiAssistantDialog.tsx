@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { X, RotateCcw, Download, Loader2, CheckCircle, AlertCircle, Search } from "lucide-react";
 import { SYSTEM_PROMPTS } from "./config/constants";
 
@@ -276,28 +276,60 @@ export default function AiAssistantDialog({ isOpen, onClose, onPromptsChanged }:
             if (!response.body) throw new Error("レスポンスボディが空です");
 
             const reader = response.body.getReader();
-            const decoder = new TextDecoder();
+            const decoder = new TextDecoder("utf-8");
+            let ndjsonBuffer = "";
+            let streamErrorMessage: string | null = null;
 
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                const text = decoder.decode(value);
+            const processNdjsonLine = (line: string) => {
+                const trimmed = line.trim();
+                if (!trimmed) return;
+                try {
+                    const data = JSON.parse(trimmed) as {
+                        status?: string;
+                        completed?: number;
+                        total?: number;
+                        error?: string;
+                    };
+                    if (data.error) {
+                        streamErrorMessage = data.error;
+                        return;
+                    }
+                    if (data.status) {
+                        updateGlobalDownload({ progress: data.status });
+                    }
+                    if (typeof data.completed === "number" && typeof data.total === "number" && data.total > 0) {
+                        updateGlobalDownload({ percent: Math.round((data.completed / data.total) * 100) });
+                    }
+                    if (data.status === "success") {
+                        updateGlobalDownload({ success: true });
+                    }
+                } catch { /* non-JSON line */ }
+            };
 
-                const lines = text.split("\n").filter(l => l.trim());
-                for (const line of lines) {
-                    try {
-                        const data = JSON.parse(line);
-                        if (data.status) {
-                            updateGlobalDownload({ progress: data.status });
-                        }
-                        if (data.completed && data.total && data.total > 0) {
-                            updateGlobalDownload({ percent: Math.round((data.completed / data.total) * 100) });
-                        }
-                        if (data.status === "success") {
-                            updateGlobalDownload({ success: true });
-                        }
-                    } catch { /* non-JSON line */ }
+            try {
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    ndjsonBuffer += decoder.decode(value, { stream: true });
+                    const lines = ndjsonBuffer.split("\n");
+                    ndjsonBuffer = lines.pop() ?? "";
+                    for (const line of lines) {
+                        processNdjsonLine(line);
+                        if (streamErrorMessage) break;
+                    }
+                    if (streamErrorMessage) break;
                 }
+
+                ndjsonBuffer += decoder.decode();
+                if (!streamErrorMessage && ndjsonBuffer.trim()) {
+                    processNdjsonLine(ndjsonBuffer);
+                }
+            } finally {
+                reader.releaseLock();
+            }
+
+            if (streamErrorMessage) {
+                throw new Error(streamErrorMessage);
             }
 
             updateGlobalDownload({
@@ -306,11 +338,13 @@ export default function AiAssistantDialog({ isOpen, onClose, onPromptsChanged }:
                 progress: "✅ ダウンロード完了！モデル一覧を更新してください。",
                 percent: 100,
             });
-        } catch (err: any) {
-            if (err.name !== "AbortError") {
+        } catch (err: unknown) {
+            const isAbort = err instanceof Error && err.name === "AbortError";
+            const errMsg = err instanceof Error ? err.message : String(err);
+            if (!isAbort) {
                 updateGlobalDownload({
                     isDownloading: false,
-                    error: err.message || "ダウンロードに失敗しました",
+                    error: errMsg || "ダウンロードに失敗しました",
                     progress: "",
                 });
             } else {
@@ -487,7 +521,7 @@ export default function AiAssistantDialog({ isOpen, onClose, onPromptsChanged }:
 
                             <div className="p-3 rounded-lg bg-ahme-bg border border-ahme-surface-border text-xs text-ahme-text-muted space-y-1">
                                 <p className="font-bold text-ahme-text-secondary">💡 ヒント</p>
-                                <p>• 上のリストにないモデルは <a href="https://ollama.com/library" className="text-ahme-primary-text underline cursor-pointer" onClick={e => { e.preventDefault(); (window as any).electronAPI?.openExternal("https://ollama.com/library"); }}>ollama.com/library</a> で確認できます</p>
+                                <p>• 上のリストにないモデルは <a href="https://ollama.com/library" className="text-ahme-primary-text underline cursor-pointer" onClick={e => { e.preventDefault(); window.electronAPI?.openExternal("https://ollama.com/library"); }}>ollama.com/library</a> で確認できます</p>
                                 <p>• モデル名を直接入力してダウンロードすることも可能です</p>
                                 <p>• ダブルクリックで即座にダウンロードを開始します</p>
                             </div>

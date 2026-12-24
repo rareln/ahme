@@ -4,6 +4,10 @@ export const runtime = "nodejs";
 
 const OLLAMA_URL = process.env.OLLAMA_API_URL || "http://localhost:11434";
 
+interface OllamaTagModel {
+    name?: string;
+}
+
 export async function GET() {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 10000);
@@ -32,18 +36,22 @@ export async function GET() {
 
         let models: string[] = [];
         if (data.models && Array.isArray(data.models)) {
-            models = data.models.map((m: any) => m.name);
+            models = (data.models as OllamaTagModel[])
+                .map((m) => m.name)
+                .filter((name): name is string => typeof name === "string" && name.length > 0);
         }
         console.log(`[Models API] Found ${models.length} models: ${models.join(", ")}`);
 
         return NextResponse.json({ models });
-    } catch (error: any) {
+    } catch (error: unknown) {
         clearTimeout(timeoutId);
-        console.error(`[Models API] Fatal Error: ${error.name} - ${error.message}`);
+        const errName = error instanceof Error ? error.name : "Error";
+        const errMsg = error instanceof Error ? error.message : String(error);
+        console.error(`[Models API] Fatal Error: ${errName} - ${errMsg}`);
 
-        const message = error.name === "AbortError"
+        const message = errName === "AbortError"
             ? "Ollama への接続がタイムアウトしました。Ollama が起動しているか確認してください。"
-            : `Ollama への接続に失敗しました: ${error.message}`;
+            : `Ollama への接続に失敗しました: ${errMsg}`;
 
         return NextResponse.json({ error: message }, { status: 500 });
     }

@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
+export const runtime = "nodejs";
+
 /**
  * POST /api/search
  * Tavily Search API を使ってWeb検索を実行し、上位3件の要約を返す。
@@ -7,6 +9,17 @@ import { NextRequest, NextResponse } from "next/server";
  */
 
 const TAVILY_API_KEY = process.env.TAVILY_API_KEY;
+
+interface TavilyResultItem {
+    title?: string;
+    url?: string;
+    content?: string;
+}
+
+function getErrorMessage(error: unknown): string {
+    if (error instanceof Error) return error.message;
+    return String(error);
+}
 
 export async function POST(req: NextRequest) {
     if (!TAVILY_API_KEY) {
@@ -59,7 +72,8 @@ export async function POST(req: NextRequest) {
 
             const data = await response.json();
 
-            const results = (data.results || []).slice(0, 3).map((r: any) => ({
+            const rawResults: TavilyResultItem[] = Array.isArray(data.results) ? data.results : [];
+            const results = rawResults.slice(0, 3).map((r) => ({
                 title: r.title || "",
                 url: r.url || "",
                 content: (r.content || "").substring(0, 200),
@@ -72,10 +86,10 @@ export async function POST(req: NextRequest) {
                 answer: data.answer || null,
                 skipped: false,
             });
-        } catch (fetchError: any) {
+        } catch (fetchError: unknown) {
             clearTimeout(timeoutId);
 
-            if (fetchError.name === "AbortError") {
+            if (fetchError instanceof Error && fetchError.name === "AbortError") {
                 console.log("[Search API] ⏰ Timeout (3s) — skipping");
                 return NextResponse.json(
                     { results: [], skipped: true, reason: "タイムアウト（3秒）" },
@@ -85,10 +99,11 @@ export async function POST(req: NextRequest) {
 
             throw fetchError;
         }
-    } catch (error: any) {
-        console.error("[Search API] Unexpected error:", error.message);
+    } catch (error: unknown) {
+        const msg = getErrorMessage(error);
+        console.error("[Search API] Unexpected error:", msg);
         return NextResponse.json(
-            { results: [], skipped: true, reason: error.message },
+            { results: [], skipped: true, reason: msg },
             { status: 200 }
         );
     }

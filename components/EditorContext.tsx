@@ -1,26 +1,29 @@
 "use client";
 
 import React, { createContext, useContext, useRef, useCallback, useState } from "react";
+import type * as MonacoNS from "monaco-editor";
+
+type MonacoEditorInstance = MonacoNS.editor.IStandaloneCodeEditor;
+type MonacoApi = typeof MonacoNS;
 
 /**
  * EditorContext — Monaco Editor インスタンスをアプリ全体で共有するための Context。
- *
- * 設計:
- * - editorRef/monacoRef は ref で保持（パフォーマンス）
- * - editorReady は state で保持（コンシューマーに通知するため）
- * - insertWithHighlight はカーソル位置に挿入 + ハイライト + 確定/破棄UI
  */
 
 const AI_WIDGET_ID = "ai-completion-confirm-widget";
 
+interface ManagedContentWidget extends MonacoNS.editor.IContentWidget {
+    _domNode: HTMLDivElement;
+}
+
 interface EditorContextType {
-    registerEditor: (editor: any, monaco: any) => void;
+    registerEditor: (editor: MonacoEditorInstance, monaco: MonacoApi) => void;
     unregisterEditor: () => void;
     insertAtCursor: (text: string) => void;
     insertWithHighlight: (text: string) => void;
     cleanupAiUI: () => void;
-    getEditor: () => any | null;
-    getMonaco: () => any | null;
+    getEditor: () => MonacoEditorInstance | null;
+    getMonaco: () => MonacoApi | null;
     editorReady: boolean;
 }
 
@@ -94,67 +97,65 @@ function ensureStyles() {
 }
 
 export function EditorProvider({ children }: { children: React.ReactNode }) {
-    const editorRef = useRef<any>(null);
-    const monacoRef = useRef<any>(null);
-    const decorationCollectionRef = useRef<any>(null);
-    const contentWidgetRef = useRef<any>(null);
-    const insertedRangeRef = useRef<any>(null);
+    const editorRef = useRef<MonacoEditorInstance | null>(null);
+    const monacoRef = useRef<MonacoApi | null>(null);
+    const decorationCollectionRef = useRef<MonacoNS.editor.IEditorDecorationsCollection | null>(null);
+    const contentWidgetRef = useRef<ManagedContentWidget | null>(null);
+    const originalReplacedTextRef = useRef<string>("");
     const [editorReady, setEditorReady] = useState(false);
-
-    const registerEditor = useCallback((editor: any, monaco: any) => {
-
-        editorRef.current = editor;
-        monacoRef.current = monaco;
-        setEditorReady(true);
-        ensureStyles();
-
-        // エディタが破棄された場合に自動的に登録解除
-        editor.onDidDispose(() => {
-
-            if (editorRef.current === editor) {
-                editorRef.current = null;
-                monacoRef.current = null;
-                setEditorReady(false);
-            }
-        });
-    }, []);
-
-    const unregisterEditor = useCallback(() => {
-
-        editorRef.current = null;
-        monacoRef.current = null;
-        setEditorReady(false);
-    }, []);
-
-    const getEditor = useCallback(() => editorRef.current, []);
-    const getMonaco = useCallback(() => monacoRef.current, []);
 
     const cleanupAiUI = useCallback(() => {
         const editor = editorRef.current;
 
         if (decorationCollectionRef.current) {
-            decorationCollectionRef.current.clear();
+            try { decorationCollectionRef.current.clear(); } catch { /* ok */ }
             decorationCollectionRef.current = null;
         }
 
-        if (contentWidgetRef.current && editor) {
-            try { editor.removeContentWidget(contentWidgetRef.current); } catch { /* ok */ }
+        if (contentWidgetRef.current) {
+            if (editor) {
+                try { editor.removeContentWidget(contentWidgetRef.current); } catch { /* ok */ }
+            }
             const domNode = contentWidgetRef.current._domNode;
             if (domNode?.parentNode) domNode.parentNode.removeChild(domNode);
             contentWidgetRef.current = null;
         }
 
-        insertedRangeRef.current = null;
+        originalReplacedTextRef.current = "";
     }, []);
+
+    const registerEditor = useCallback((editor: MonacoEditorInstance, monaco: MonacoApi) => {
+        editorRef.current = editor;
+        monacoRef.current = monaco;
+        setEditorReady(true);
+        ensureStyles();
+
+        // エディタが破棄された場合に自動的に登録解除・UIクリーンアップ
+        editor.onDidDispose(() => {
+            if (editorRef.current === editor) {
+                cleanupAiUI();
+                editorRef.current = null;
+                monacoRef.current = null;
+                setEditorReady(false);
+            }
+        });
+    }, [cleanupAiUI]);
+
+    const unregisterEditor = useCallback(() => {
+        cleanupAiUI();
+        editorRef.current = null;
+        monacoRef.current = null;
+        setEditorReady(false);
+    }, [cleanupAiUI]);
+
+    const getEditor = useCallback(() => editorRef.current, []);
+    const getMonaco = useCallback(() => monacoRef.current, []);
 
     const insertAtCursor = useCallback((text: string) => {
         const editor = editorRef.current;
         const monaco = monacoRef.current;
         if (!editor || !monaco) {
-            console.warn("[EditorContext] insertAtCursor: Editor not available", {
-                editorRef: !!editorRef.current,
-                monacoRef: !!monacoRef.current,
-            });
+            console.warn("[EditorContext] insertAtCursor: Editor not available");
             return;
         }
 
@@ -184,8 +185,6 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
         const monaco = monacoRef.current;
         if (!editor || !monaco) {
             console.warn("[EditorContext] insertWithHighlight: Editor not available", {
-                editorRef: !!editorRef.current,
-                monacoRef: !!monacoRef.current,
                 editorReady,
             });
             return;
@@ -195,6 +194,7 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
 
         const position = editor.getPosition();
         const selection = editor.getSelection();
+        const model = editor.getModel();
 
         const insertRange = (selection && !selection.isEmpty())
             ? selection
@@ -204,6 +204,12 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
                 position?.lineNumber ?? 1,
                 position?.column ?? 1
             );
+
+        // 破棄時に選択置換前の元テキストを復元できるよう保持
+        originalReplacedTextRef.current =
+            selection && !selection.isEmpty() && model
+                ? model.getValueInRange(selection)
+                : "";
 
         const startLine = insertRange.startLineNumber;
         const startCol = insertRange.startColumn;
@@ -224,8 +230,6 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
             endLine = startLine + lines.length - 1;
             endCol = lines[lines.length - 1].length + 1;
         }
-
-        insertedRangeRef.current = { startLine, startCol, endLine, endCol };
 
         const highlightRange = new monaco.Range(startLine, startCol, endLine, endCol);
 
@@ -253,50 +257,50 @@ export function EditorProvider({ children }: { children: React.ReactNode }) {
             </button>
         `;
 
-        domNode.querySelector(".ai-confirm-accept")!.addEventListener("click", (e) => {
+        domNode.querySelector(".ai-confirm-accept")?.addEventListener("click", (e) => {
             e.stopPropagation();
             cleanupAiUI();
             editorRef.current?.focus();
         });
 
-        domNode.querySelector(".ai-confirm-discard")!.addEventListener("click", (e) => {
+        domNode.querySelector(".ai-confirm-discard")?.addEventListener("click", (e) => {
             e.stopPropagation();
-            const saved = insertedRangeRef.current;
             const currentEditor = editorRef.current;
-            const currentMonaco = monacoRef.current;
+            const trackedRange = decorationCollectionRef.current?.getRange(0) ?? null;
+            const restoreText = originalReplacedTextRef.current;
             cleanupAiUI();
-            if (saved && currentEditor?.getModel() && currentMonaco) {
+            if (trackedRange && currentEditor?.getModel()) {
                 currentEditor.executeEdits("discard-insert", [{
-                    range: new currentMonaco.Range(
-                        saved.startLine, saved.startCol,
-                        saved.endLine, saved.endCol
-                    ),
-                    text: "",
+                    range: trackedRange,
+                    text: restoreText,
                     forceMoveMarkers: true,
                 }]);
             }
             currentEditor?.focus();
         });
 
-        const widget = {
+        const widget: ManagedContentWidget = {
             _domNode: domNode,
             getId: () => AI_WIDGET_ID,
             getDomNode: () => domNode,
-            getPosition: () => ({
-                position: { lineNumber: endLine, column: endCol },
-                preference: [
-                    monaco.editor.ContentWidgetPositionPreference.BELOW,
-                    monaco.editor.ContentWidgetPositionPreference.ABOVE,
-                ],
-            }),
+            getPosition: () => {
+                const tracked = decorationCollectionRef.current?.getRange(0);
+                return {
+                    position: tracked
+                        ? { lineNumber: tracked.endLineNumber, column: tracked.endColumn }
+                        : { lineNumber: endLine, column: endCol },
+                    preference: [
+                        monaco.editor.ContentWidgetPositionPreference.BELOW,
+                        monaco.editor.ContentWidgetPositionPreference.ABOVE,
+                    ],
+                };
+            },
         };
 
         contentWidgetRef.current = widget;
         editor.addContentWidget(widget);
         editor.focus();
         editor.revealLineInCenter(endLine);
-
-
     }, [cleanupAiUI, editorReady]);
 
     return (

@@ -51,4 +51,5 @@ __pycache__/
 # AHME specific
 /src-tauri.bak/
 /src-tauri/
+/public/monaco/
 window-state.json

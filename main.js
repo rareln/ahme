@@ -1,38 +1,358 @@
 process.env['ELECTRON_DISABLE_SECURITY_WARNINGS'] = 'true';
 
-const { app, BrowserWindow, ipcMain, dialog, Menu, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, shell, screen } = require('electron');
 const path = require('path');
+const os = require('os');
+const http = require('http');
+const { fileURLToPath } = require('url');
+const { spawn } = require('child_process');
 const fs = require('fs').promises;
 const fsSync = require('fs');
 
+const SERVER_PORT = Number(process.env.AHME_PORT || 3002);
+const SERVER_HOST = 'localhost';
+const SERVER_URL = `http://${SERVER_HOST}:${SERVER_PORT}`;
+
 const STATE_FILE = path.join(app.getPath('userData'), 'window-state.json');
+const CHAT_HISTORY_FILE = path.join(app.getPath('userData'), 'chat_history.json');
+
+let mainWindow = null;
+let isRendererReady = false;
+let pendingOpenFiles = [];
+let nextServerProcess = null;
+let isShuttingDown = false;
+
+// --- ファイル単位のアトミック直列書き込みユーティリティ ---
+const fileWriteQueues = new Map();
+
+function writeFileAtomic(targetPath, content) {
+    const prev = fileWriteQueues.get(targetPath) || Promise.resolve();
+    const next = prev
+        .catch(() => {})
+        .then(async () => {
+            const dir = path.dirname(targetPath);
+            await fs.mkdir(dir, { recursive: true });
+            const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+            await fs.writeFile(tmpPath, content, 'utf8');
+            await fs.rename(tmpPath, targetPath);
+        });
+    fileWriteQueues.set(targetPath, next);
+    return next;
+}
+
+// --- 外部ファイルパス抽出・正規化 ---
+function normalizeCandidatePath(raw, baseDir) {
+    if (!raw || typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+
+    let resolved = trimmed;
+    if (trimmed.startsWith('file://')) {
+        try {
+            resolved = fileURLToPath(trimmed);
+        } catch {
+            return null;
+        }
+    } else if (!path.isAbsolute(trimmed)) {
+        resolved = path.resolve(baseDir || process.cwd(), trimmed);
+    }
+
+    try {
+        if (fsSync.existsSync(resolved) && fsSync.statSync(resolved).isFile()) {
+            return resolved;
+        }
+    } catch {
+        // アクセス不可等は無視
+    }
+    return null;
+}
+
+function extractFilePaths(argv, cwd, envFile, additionalData) {
+    const results = [];
+    const seen = new Set();
+    const addCandidate = (raw, baseDir) => {
+        const normalized = normalizeCandidatePath(raw, baseDir);
+        if (normalized && !seen.has(normalized)) {
+            seen.add(normalized);
+            results.push(normalized);
+        }
+    };
+
+    const resolvedCwd = additionalData?.cwd || cwd || process.cwd();
+
+    if (additionalData && Array.isArray(additionalData.files)) {
+        for (const f of additionalData.files) {
+            addCandidate(f, resolvedCwd);
+        }
+    } else if (additionalData && typeof additionalData.filepath === 'string') {
+        addCandidate(additionalData.filepath, resolvedCwd);
+    }
+
+    if (envFile && typeof envFile === 'string') {
+        addCandidate(envFile, resolvedCwd);
+    }
+
+    if (Array.isArray(argv) && argv.length > 0) {
+        const dashDashIndex = argv.indexOf('--');
+        if (dashDashIndex !== -1) {
+            for (const arg of argv.slice(dashDashIndex + 1)) {
+                if (arg && !arg.startsWith('-')) {
+                    addCandidate(arg, resolvedCwd);
+                }
+            }
+        } else {
+            const appDirResolved = path.resolve(__dirname);
+            for (let i = 1; i < argv.length; i++) {
+                const arg = argv[i];
+                if (!arg || arg.startsWith('-')) continue;
+                const absArg = path.resolve(resolvedCwd, arg);
+                if (absArg === appDirResolved || arg === '.' || arg === './') continue;
+                addCandidate(arg, resolvedCwd);
+            }
+        }
+    }
+
+    return results;
+}
+
+// --- Next.js ローカルサーバーの疎通確認・起動・停止 ---
+function checkServerReady(timeoutMs = 1000) {
+    return new Promise((resolve) => {
+        const req = http.get(
+            {
+                hostname: '127.0.0.1',
+                port: SERVER_PORT,
+                path: '/',
+                timeout: timeoutMs,
+            },
+            (res) => {
+                res.resume();
+                resolve(res.statusCode >= 200 && res.statusCode < 500);
+            }
+        );
+        req.on('error', () => resolve(false));
+        req.on('timeout', () => {
+            req.destroy();
+            resolve(false);
+        });
+    });
+}
+
+async function waitForServer(maxWaitMs = 20000, intervalMs = 120) {
+    const start = Date.now();
+    while (Date.now() - start < maxWaitMs) {
+        if (isShuttingDown) return false;
+        if (await checkServerReady(500)) {
+            return true;
+        }
+        await new Promise((r) => setTimeout(r, intervalMs));
+    }
+    return false;
+}
+
+function stopNextServer() {
+    if (!nextServerProcess || nextServerProcess.killed) return;
+    const proc = nextServerProcess;
+    nextServerProcess = null;
+    try {
+        proc.kill('SIGTERM');
+    } catch {
+        // ignore
+    }
+    setTimeout(() => {
+        try {
+            if (proc.exitCode === null) {
+                proc.kill('SIGKILL');
+            }
+        } catch {
+            // ignore
+        }
+    }, 2000).unref();
+}
+
+async function ensureNextServerRunning() {
+    if (await checkServerReady(400)) {
+        return true;
+    }
+
+    const nextBin = path.join(__dirname, 'node_modules', 'next', 'dist', 'bin', 'next');
+    if (!fsSync.existsSync(nextBin)) {
+        console.error('[AHME] Next.js binary not found:', nextBin);
+        return false;
+    }
+
+    const env = { ...process.env };
+    delete env.ELECTRON_RUN_AS_NODE;
+
+    // 同じ Node ランタイム（fnm 等）で next start を直接起動
+    const nodeExec = process.env.AHME_NODE_BIN || 'node';
+    nextServerProcess = spawn(nodeExec, [nextBin, 'start', '-p', String(SERVER_PORT)], {
+        cwd: __dirname,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    nextServerProcess.stdout?.on('data', (chunk) => {
+        process.stdout.write(`[next] ${chunk}`);
+    });
+    nextServerProcess.stderr?.on('data', (chunk) => {
+        process.stderr.write(`[next] ${chunk}`);
+    });
+    nextServerProcess.on('exit', (code, signal) => {
+        console.log(`[AHME] next-server exited (code=${code}, signal=${signal})`);
+        nextServerProcess = null;
+    });
+
+    return await waitForServer(25000, 100);
+}
+
+// --- ウィンドウ状態の復元・デバウンス保存 ---
+function isBoundsVisibleOnDisplays(bounds) {
+    if (typeof bounds.x !== 'number' || typeof bounds.y !== 'number') return false;
+    const displays = screen.getAllDisplays();
+    if (!displays || displays.length === 0) return true;
+    return displays.some((display) => {
+        const wa = display.workArea;
+        const overlapX = Math.max(0, Math.min(bounds.x + bounds.width, wa.x + wa.width) - Math.max(bounds.x, wa.x));
+        const overlapY = Math.max(0, Math.min(bounds.y + bounds.height, wa.y + wa.height) - Math.max(bounds.y, wa.y));
+        return overlapX >= 80 && overlapY >= 80;
+    });
+}
 
 async function getWindowState() {
     try {
         const data = await fs.readFile(STATE_FILE, 'utf8');
-        return JSON.parse(data);
+        const parsed = JSON.parse(data);
+        const width = typeof parsed.width === 'number' && parsed.width >= 400 ? parsed.width : 1200;
+        const height = typeof parsed.height === 'number' && parsed.height >= 300 ? parsed.height : 800;
+        const candidate = { x: parsed.x, y: parsed.y, width, height };
+        if (isBoundsVisibleOnDisplays(candidate)) {
+            return candidate;
+        }
+        return { width, height };
     } catch {
         return { width: 1200, height: 800 };
     }
 }
 
-async function saveWindowState(win) {
+let saveWindowStateTimer = null;
+
+function saveWindowStateImmediate(win) {
+    if (!win || win.isDestroyed() || win.isMinimized() || win.isMaximized()) return;
     const bounds = win.getBounds();
-    try {
-        await fs.writeFile(STATE_FILE, JSON.stringify(bounds), 'utf8');
-    } catch (err) {
+    writeFileAtomic(STATE_FILE, JSON.stringify(bounds)).catch((err) => {
         console.error('Failed to save window state:', err);
+    });
+}
+
+function scheduleSaveWindowState(win) {
+    if (saveWindowStateTimer) {
+        clearTimeout(saveWindowStateTimer);
+    }
+    saveWindowStateTimer = setTimeout(() => {
+        saveWindowStateTimer = null;
+        saveWindowStateImmediate(win);
+    }, 300);
+}
+
+// --- 外部ファイル読み込み・配信 ---
+async function loadFileContent(filePath) {
+    if (!filePath) return null;
+    try {
+        const content = await fs.readFile(filePath, 'utf8');
+        const fileName = path.basename(filePath);
+        return { fileName, content, filePath };
+    } catch (e) {
+        console.error('File read error:', e);
+        return null;
+    }
+}
+
+async function enqueueOrSendFiles(filePaths) {
+    if (!Array.isArray(filePaths) || filePaths.length === 0) return;
+
+    if (mainWindow && !mainWindow.isDestroyed() && isRendererReady) {
+        for (const fp of filePaths) {
+            const data = await loadFileContent(fp);
+            if (data && mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.send('open-external-file', data);
+            }
+        }
+    } else {
+        for (const fp of filePaths) {
+            if (!pendingOpenFiles.includes(fp)) {
+                pendingOpenFiles.push(fp);
+            }
+        }
+    }
+}
+
+function focusMainWindow() {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    if (!mainWindow.isVisible()) mainWindow.show();
+    if (typeof mainWindow.moveTop === 'function') {
+        mainWindow.moveTop();
+    }
+    mainWindow.focus();
+}
+
+function buildLoadingSplashHtml() {
+    return `<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<title>AHME</title>
+<style>
+  html, body {
+    margin: 0; height: 100%; background: #111827; color: #e5e7eb;
+    font-family: "Noto Sans CJK JP", system-ui, -apple-system, sans-serif;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .box { text-align: center; }
+  .title { font-size: 20px; font-weight: 700; letter-spacing: 0.08em; margin-bottom: 10px; color: #60a5fa; }
+  .sub { font-size: 13px; color: #9ca3af; }
+</style>
+</head>
+<body>
+  <div class="box">
+    <div class="title">AHME</div>
+    <div class="sub">エディタを起動しています...</div>
+  </div>
+</body>
+</html>`;
+}
+
+async function loadAppWithRetry(win, maxAttempts = 5) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (!win || win.isDestroyed() || isShuttingDown) return;
+        try {
+            await win.loadURL(SERVER_URL);
+            return;
+        } catch (err) {
+            console.error(`Failed to load URL (attempt ${attempt}/${maxAttempts}):`, err);
+            if (attempt < maxAttempts) {
+                await new Promise((r) => setTimeout(r, 500));
+            } else if (!win.isDestroyed()) {
+                const errHtml = `<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8" /><title>AHME - 起動エラー</title><style>body{background:#111827;color:#f87171;font-family:sans-serif;padding:40px;}</style></head><body><h2>AHME の読み込みに失敗しました</h2><p>ローカルサーバー (${SERVER_URL}) に接続できませんでした。</p><pre>${escapeHtml(err?.message || String(err))}</pre></body></html>`;
+                win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(errHtml)}`).catch(() => {});
+            }
+        }
     }
 }
 
 async function createWindow() {
     const state = await getWindowState();
+    isRendererReady = false;
 
+    const iconPath = path.join(__dirname, 'icon.png');
     const win = new BrowserWindow({
         x: state.x,
         y: state.y,
         width: state.width,
         height: state.height,
+        backgroundColor: '#111827',
+        icon: fsSync.existsSync(iconPath) ? iconPath : undefined,
         webPreferences: {
             nodeIntegration: false,
             contextIsolation: true,
@@ -40,20 +360,23 @@ async function createWindow() {
         },
     });
 
-    // リサイズ・移動時に状態を保存
-    const saveState = () => saveWindowState(win);
-    win.on('resize', saveState);
-    win.on('move', saveState);
-    win.on('close', saveState);
+    mainWindow = win;
 
-    // 開発時は localhost:3002 をロード
-    const isDev = process.env.NODE_ENV !== 'production';
-    const startUrl = isDev
-        ? 'http://localhost:3002'
-        : `file://${path.join(__dirname, 'out/index.html')}`;
-
-    win.loadURL(startUrl).catch(err => {
-        console.error('Failed to load URL:', err);
+    // リサイズ・移動時にデバウンス保存、終了時は即時保存
+    win.on('resize', () => scheduleSaveWindowState(win));
+    win.on('move', () => scheduleSaveWindowState(win));
+    win.on('close', () => {
+        if (saveWindowStateTimer) {
+            clearTimeout(saveWindowStateTimer);
+            saveWindowStateTimer = null;
+        }
+        saveWindowStateImmediate(win);
+    });
+    win.on('closed', () => {
+        if (mainWindow === win) {
+            mainWindow = null;
+            isRendererReady = false;
+        }
     });
 
     // 外部リンク（target="_blank"）をOSのデフォルトブラウザで開く
@@ -72,17 +395,23 @@ async function createWindow() {
         }
     });
 
+    const sendMenuEvent = (channel) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send(channel);
+        }
+    };
+
     // メニューの構築 (日本語化)
     const template = [
         {
             label: 'ファイル',
             submenu: [
-                { label: '新規作成', accelerator: 'CmdOrCtrl+N', click: () => win.webContents.send('menu:new-file') },
-                { label: '開く', accelerator: 'CmdOrCtrl+O', click: () => win.webContents.send('menu:open-file') },
+                { label: '新規作成', accelerator: 'CmdOrCtrl+N', click: () => sendMenuEvent('menu:new-file') },
+                { label: '開く', accelerator: 'CmdOrCtrl+O', click: () => sendMenuEvent('menu:open-file') },
                 { type: 'separator' },
-                { label: '保存', accelerator: 'CmdOrCtrl+S', click: () => win.webContents.send('menu:save-file') },
-                { label: '名前を付けて保存', accelerator: 'CmdOrCtrl+Shift+S', click: () => win.webContents.send('menu:save-as-file') },
-                { label: 'PDFエクスポート', accelerator: 'CmdOrCtrl+Shift+P', click: () => win.webContents.send('menu:export-pdf') },
+                { label: '保存', accelerator: 'CmdOrCtrl+S', click: () => sendMenuEvent('menu:save-file') },
+                { label: '名前を付けて保存', accelerator: 'CmdOrCtrl+Shift+S', click: () => sendMenuEvent('menu:save-as-file') },
+                { label: 'PDFエクスポート', accelerator: 'CmdOrCtrl+Shift+P', click: () => sendMenuEvent('menu:export-pdf') },
                 { type: 'separator' },
                 { label: '終了', role: 'quit' }
             ]
@@ -90,16 +419,16 @@ async function createWindow() {
         {
             label: '編集',
             submenu: [
-                { label: '元に戻す', accelerator: 'CmdOrCtrl+Z', click: () => win.webContents.send('menu:undo') },
-                { label: 'やり直し', accelerator: 'CmdOrCtrl+Y', click: () => win.webContents.send('menu:redo') },
+                { label: '元に戻す', accelerator: 'CmdOrCtrl+Z', click: () => sendMenuEvent('menu:undo') },
+                { label: 'やり直し', accelerator: 'CmdOrCtrl+Y', click: () => sendMenuEvent('menu:redo') },
                 { type: 'separator' },
                 { label: '切り取り', role: 'cut' },
                 { label: 'コピー', role: 'copy' },
                 { label: '貼り付け', role: 'paste' },
                 { label: 'すべて選択', role: 'selectAll' },
                 { type: 'separator' },
-                { label: '検索', accelerator: 'CmdOrCtrl+F', click: () => win.webContents.send('menu:search') },
-                { label: '置換', accelerator: 'CmdOrCtrl+H', click: () => win.webContents.send('menu:replace') }
+                { label: '検索', accelerator: 'CmdOrCtrl+F', click: () => sendMenuEvent('menu:search') },
+                { label: '置換', accelerator: 'CmdOrCtrl+H', click: () => sendMenuEvent('menu:replace') }
             ]
         },
         {
@@ -119,14 +448,30 @@ async function createWindow() {
 
     const menu = Menu.buildFromTemplate(template);
     Menu.setApplicationMenu(menu);
+
+    // サーバー起動前なら即座に軽量スプラッシュを表示して視覚フィードバックを返す
+    const alreadyRunning = await checkServerReady(200);
+    if (!alreadyRunning) {
+        win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(buildLoadingSplashHtml())}`).catch(() => {});
+        const ready = await ensureNextServerRunning();
+        if (!ready) {
+            console.error('[AHME] Timed out waiting for Next.js server');
+        }
+    }
+
+    await loadAppWithRetry(win);
 }
 
 // 最後に開いた/保存したディレクトリを記憶
 let lastOpenDir = null;
 let lastSaveDir = null;
 
-ipcMain.handle('dialog:openFile', async () => {
-    const { canceled, filePaths } = await dialog.showOpenDialog({
+function getParentWindow(event) {
+    return BrowserWindow.fromWebContents(event.sender) || mainWindow || undefined;
+}
+
+ipcMain.handle('dialog:openFile', async (event) => {
+    const { canceled, filePaths } = await dialog.showOpenDialog(getParentWindow(event), {
         defaultPath: lastOpenDir || undefined,
         properties: ['openFile'],
         filters: [
@@ -134,31 +479,34 @@ ipcMain.handle('dialog:openFile', async () => {
             { name: 'すべてのファイル', extensions: ['*'] }
         ]
     });
-    if (canceled) return null;
+    if (canceled || !filePaths || filePaths.length === 0) return null;
     lastOpenDir = path.dirname(filePaths[0]);
     return filePaths[0];
 });
 
-ipcMain.handle('dialog:getSavePath', async (event, { defaultPath }) => {
+ipcMain.handle('dialog:getSavePath', async (event, payload) => {
+    const defaultPath = payload?.defaultPath;
     let resolvedDefault = defaultPath;
-    if (defaultPath && !path.isAbsolute(defaultPath) && lastSaveDir) {
+    if (typeof defaultPath === 'string' && !path.isAbsolute(defaultPath) && lastSaveDir) {
         resolvedDefault = path.join(lastSaveDir, defaultPath);
     }
-    const { canceled, filePath } = await dialog.showSaveDialog({
+    const { canceled, filePath } = await dialog.showSaveDialog(getParentWindow(event), {
         defaultPath: resolvedDefault || defaultPath,
         filters: [
             { name: 'テキストファイル', extensions: ['txt', 'md', 'json', 'html', 'css', 'js', 'ts', 'tsx'] },
             { name: 'すべてのファイル', extensions: ['*'] }
         ]
     });
-    if (canceled) return null;
+    if (canceled || !filePath) return null;
     lastSaveDir = path.dirname(filePath);
     return filePath;
 });
 
-ipcMain.handle('dialog:saveFile', async (event, { content, filePath }) => {
+ipcMain.handle('dialog:saveFile', async (event, { content, filePath } = {}) => {
+    if (typeof filePath !== 'string' || !filePath.trim() || typeof content !== 'string') {
+        throw new Error('無効な保存パラメータです');
+    }
     try {
-        console.log(`Saving to: ${filePath}, Content length: ${content.length}`);
         await fs.writeFile(filePath, content, 'utf8');
         return true;
     } catch (error) {
@@ -167,19 +515,22 @@ ipcMain.handle('dialog:saveFile', async (event, { content, filePath }) => {
     }
 });
 
-ipcMain.handle('dialog:saveAsFile', async (event, { content, defaultPath }) => {
+ipcMain.handle('dialog:saveAsFile', async (event, { content, defaultPath } = {}) => {
+    if (typeof content !== 'string') {
+        throw new Error('無効な保存内容です');
+    }
     let resolvedDefault = defaultPath;
-    if (defaultPath && !path.isAbsolute(defaultPath) && lastSaveDir) {
+    if (typeof defaultPath === 'string' && !path.isAbsolute(defaultPath) && lastSaveDir) {
         resolvedDefault = path.join(lastSaveDir, defaultPath);
     }
-    const { canceled, filePath } = await dialog.showSaveDialog({
+    const { canceled, filePath } = await dialog.showSaveDialog(getParentWindow(event), {
         defaultPath: resolvedDefault || defaultPath,
         filters: [
             { name: 'テキストファイル', extensions: ['txt', 'md', 'json', 'html', 'css', 'js', 'ts', 'tsx'] },
             { name: 'すべてのファイル', extensions: ['*'] }
         ]
     });
-    if (canceled) return false;
+    if (canceled || !filePath) return false;
 
     let finalPath = filePath;
     if (!path.basename(finalPath).includes('.')) {
@@ -197,6 +548,9 @@ ipcMain.handle('dialog:saveAsFile', async (event, { content, defaultPath }) => {
 });
 
 ipcMain.handle('fs:readFile', async (event, filePath) => {
+    if (typeof filePath !== 'string' || !filePath.trim()) {
+        throw new Error('ファイルパスが無効です');
+    }
     try {
         return await fs.readFile(filePath, 'utf8');
     } catch (error) {
@@ -205,7 +559,10 @@ ipcMain.handle('fs:readFile', async (event, filePath) => {
     }
 });
 
-ipcMain.handle('fs:writeFile', async (event, { path: filePath, content }) => {
+ipcMain.handle('fs:writeFile', async (event, { path: filePath, content } = {}) => {
+    if (typeof filePath !== 'string' || !filePath.trim() || typeof content !== 'string') {
+        throw new Error('無効な書き込みパラメータです');
+    }
     try {
         await fs.writeFile(filePath, content, 'utf8');
         return true;
@@ -232,6 +589,22 @@ function escapeHtml(str) {
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
+}
+
+function sanitizeHref(rawUrl) {
+    const trimmed = String(rawUrl || '').trim();
+    if (/^(?:https?:|mailto:|#)/i.test(trimmed)) {
+        return trimmed;
+    }
+    return '#';
+}
+
+function sanitizeImgSrc(rawUrl) {
+    const trimmed = String(rawUrl || '').trim();
+    if (/^(?:https?:|data:image\/|file:)/i.test(trimmed)) {
+        return trimmed;
+    }
+    return '';
 }
 
 function renderInlineMarkdown(text) {
@@ -261,18 +634,25 @@ function renderInlineMarkdown(text) {
     });
 
     let out = escapeHtml(working);
-    // 画像
-    out = out.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img alt="$1" src="$2" />');
-    // リンク
-    out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
+    // 画像（安全なスキームのみ許可）
+    out = out.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, src) => {
+        const safeSrc = sanitizeImgSrc(src);
+        if (!safeSrc) return alt;
+        return `<img alt="${alt}" src="${safeSrc}" />`;
+    });
+    // リンク（安全なスキームのみ許可）
+    out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, href) => {
+        const safeHref = sanitizeHref(href);
+        return `<a href="${safeHref}">${label}</a>`;
+    });
     // 太字 + 斜体
     out = out.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
-    // 太字
+    // 太字（単語内アンダースコアの誤変換を防止）
     out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-    out = out.replace(/__([^_]+)__/g, '<strong>$1</strong>');
-    // 斜体
+    out = out.replace(/(?<![A-Za-z0-9_])__([^_\n]+)__(?![A-Za-z0-9_])/g, '<strong>$1</strong>');
+    // 斜体（snake_case_identifier の誤変換を防止）
     out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-    out = out.replace(/_([^_]+)_/g, '<em>$1</em>');
+    out = out.replace(/(?<![A-Za-z0-9_])_([^_\n]+)_(?![A-Za-z0-9_])/g, '<em>$1</em>');
     // 打ち消し線
     out = out.replace(/~~([^~]+)~~/g, '<del>$1</del>');
 
@@ -288,9 +668,9 @@ function stripMarkdownInline(text) {
         .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
         .replace(/\*\*\*([^*]+)\*\*\*/g, '$1')
         .replace(/\*\*([^*]+)\*\*/g, '$1')
-        .replace(/__([^_]+)__/g, '$1')
+        .replace(/(?<![A-Za-z0-9_])__([^_\n]+)__(?![A-Za-z0-9_])/g, '$1')
         .replace(/\*([^*]+)\*/g, '$1')
-        .replace(/_([^_]+)_/g, '$1')
+        .replace(/(?<![A-Za-z0-9_])_([^_\n]+)_(?![A-Za-z0-9_])/g, '$1')
         .replace(/~~([^~]+)~~/g, '$1')
         .trim();
 }
@@ -601,15 +981,23 @@ function buildBookStructuredHtml(markdown, fallbackTitle) {
     return `${coverSectionHtml}\n${tocSectionHtml}\n${mainSectionHtml}`;
 }
 
-function buildPrintHtmlDocument({ bodyHtml, title }) {
+function hasMathSyntax(text) {
+    return typeof text === 'string' && /(?:\$[^\$\n]+\$|\$\$|\\\(|\\\[)/.test(text);
+}
+
+function buildPrintHtmlDocument({ bodyHtml, title, enableMath = false }) {
+    const katexHead = enableMath
+        ? `<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"></script>`
+        : '';
+
     return `<!DOCTYPE html>
 <html lang="ja">
 <head>
 <meta charset="UTF-8" />
 <title>${escapeHtml(title || 'Document')}</title>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"></script>
+${katexHead}
 <style>
   @page {
     size: A4;
@@ -789,8 +1177,8 @@ function buildPrintHtmlDocument({ bodyHtml, title }) {
     page-break-before: always;
   }
   .document-body > h1:first-child {
-    break-before: page;
-    page-break-before: always;
+    break-before: auto;
+    page-break-before: auto;
   }
   .document-body h2 {
     font-size: 15.5pt;
@@ -917,9 +1305,9 @@ function buildPrintHtmlDocument({ bodyHtml, title }) {
   }
 </style>
 <script>
-  // 見出しの印刷ページ番号を実測・算出して目次（TOC）に埋め込む
+  const ENABLE_MATH = ${enableMath ? 'true' : 'false'};
+
   function computeAndFillTocPageNumbers() {
-    // A4 縦 (297mm) - 上余白(20mm) - 下余白(22mm) = 255mm の印刷可能高さ (96dpi換算: 255 * 96 / 25.4 ≈ 963.78px)
     const MM_TO_PX = 96 / 25.4;
     const PRINTABLE_PAGE_HEIGHT_PX = (297 - 20 - 22) * MM_TO_PX;
 
@@ -927,14 +1315,9 @@ function buildPrintHtmlDocument({ bodyHtml, title }) {
     const tocEl = document.querySelector('.toc-page');
     const bodyEl = document.querySelector('.document-body');
 
-    // 1. 表紙のページ数 (通常 1ページ)
     const coverPages = coverEl ? 1 : 0;
-
-    // 2. 目次のページ数 (目次自身の高さから算出、最低1ページ)
     const tocHeight = tocEl ? tocEl.getBoundingClientRect().height : 0;
     const tocPages = tocEl ? Math.max(1, Math.ceil(tocHeight / PRINTABLE_PAGE_HEIGHT_PX)) : 0;
-
-    // 本文開始ページ番号 (表紙1p + 目次1p なら 3ページ目から開始)
     let currentPage = coverPages + tocPages + 1;
 
     if (!bodyEl) return;
@@ -942,8 +1325,6 @@ function buildPrintHtmlDocument({ bodyHtml, title }) {
     const children = Array.from(bodyEl.children);
     const headingPageMap = {};
 
-    // 本文の要素を上から走査し、h1 での強制改ページ (break-before: page) と
-    // ページ高さ (PRINTABLE_PAGE_HEIGHT_PX) 及び分割禁止要素を考慮して各見出しのページ番号を算出
     let chapterStartTop = null;
     let pageOffsetInChapter = 0;
     let currentPageTopY = null;
@@ -957,7 +1338,6 @@ function buildPrintHtmlDocument({ bodyHtml, title }) {
 
       if (tag === 'H1') {
         if (chapterStartTop !== null) {
-          // 前の章の最終ページから次の新ページへ強制改ページ
           currentPage += pageOffsetInChapter + 1;
         }
         chapterStartTop = elTop;
@@ -985,7 +1365,6 @@ function buildPrintHtmlDocument({ bodyHtml, title }) {
           distFromPageTop + elHeight > PRINTABLE_PAGE_HEIGHT_PX &&
           elHeight <= PRINTABLE_PAGE_HEIGHT_PX
         ) {
-          // break-inside: avoid 要素がページ境界を跨ぐ場合は次ページ先頭に送られる
           pageOffsetInChapter += 1;
           currentPageTopY = elTop;
         }
@@ -995,7 +1374,6 @@ function buildPrintHtmlDocument({ bodyHtml, title }) {
         headingPageMap[el.id] = currentPage + pageOffsetInChapter;
       }
 
-      // 要素自体が複数ページに跨る長大要素の場合のページ進行を反映
       const bottomY = elTop + elHeight;
       if (bottomY - currentPageTopY > PRINTABLE_PAGE_HEIGHT_PX) {
         const extraPages = Math.floor((bottomY - currentPageTopY) / PRINTABLE_PAGE_HEIGHT_PX);
@@ -1004,7 +1382,6 @@ function buildPrintHtmlDocument({ bodyHtml, title }) {
       }
     }
 
-    // 目次リンクに算出したページ番号を埋め込む
     const tocLinks = document.querySelectorAll('.toc-link');
     tocLinks.forEach((link) => {
       const targetId = link.getAttribute('data-target-id') || (link.getAttribute('href') || '').replace(/^#/, '');
@@ -1018,7 +1395,7 @@ function buildPrintHtmlDocument({ bodyHtml, title }) {
   function initializePrintDocument() {
     if (window.__pdfRenderReady) return;
     try {
-      if (typeof renderMathInElement === 'function') {
+      if (ENABLE_MATH && typeof renderMathInElement === 'function') {
         renderMathInElement(document.body, {
           delimiters: [
             { left: '$$', right: '$$', display: true },
@@ -1038,7 +1415,7 @@ function buildPrintHtmlDocument({ bodyHtml, title }) {
   }
 
   document.addEventListener('DOMContentLoaded', () => {
-    if (typeof renderMathInElement === 'function') {
+    if (!ENABLE_MATH || typeof renderMathInElement === 'function') {
       initializePrintDocument();
     } else {
       window.addEventListener('load', initializePrintDocument, { once: true });
@@ -1066,8 +1443,8 @@ ipcMain.handle('export-pdf', async (event, data) => {
         resolvedDefault = path.join(lastSaveDir, rawDefaultPath);
     }
 
-    const parentWin = BrowserWindow.fromWebContents(event.sender);
-    const { canceled, filePath } = await dialog.showSaveDialog(parentWin || undefined, {
+    const parentWin = getParentWindow(event);
+    const { canceled, filePath } = await dialog.showSaveDialog(parentWin, {
         title: 'PDFとしてエクスポート',
         defaultPath: resolvedDefault,
         filters: [
@@ -1086,9 +1463,15 @@ ipcMain.handle('export-pdf', async (event, data) => {
     }
 
     let printWin = null;
+    let tempHtmlPath = null;
     try {
         const bodyHtml = providedHtml || buildBookStructuredHtml(markdown, title);
-        const fullHtml = buildPrintHtmlDocument({ bodyHtml, title });
+        const enableMath = hasMathSyntax(providedHtml || markdown);
+        const fullHtml = buildPrintHtmlDocument({ bodyHtml, title, enableMath });
+
+        // data: URL 約2MB制限を回避するため一時 HTML ファイル経由で読み込む
+        tempHtmlPath = path.join(os.tmpdir(), `ahme-pdf-${process.pid}-${Date.now()}.html`);
+        await fs.writeFile(tempHtmlPath, fullHtml, 'utf8');
 
         printWin = new BrowserWindow({
             show: false,
@@ -1100,8 +1483,7 @@ ipcMain.handle('export-pdf', async (event, data) => {
             },
         });
 
-        const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(fullHtml)}`;
-        await printWin.loadURL(dataUrl);
+        await printWin.loadFile(tempHtmlPath);
 
         // KaTeX の数式レンダリングと目次ページ番号計算が完了するまで待機
         await printWin.webContents.executeJavaScript(`
@@ -1109,12 +1491,12 @@ ipcMain.handle('export-pdf', async (event, data) => {
                 const check = () => {
                     if (window.__pdfRenderReady) {
                         if (document.fonts && document.fonts.ready) {
-                            document.fonts.ready.then(() => setTimeout(resolve, 100));
+                            document.fonts.ready.then(() => setTimeout(resolve, 80));
                         } else {
-                            setTimeout(resolve, 100);
+                            setTimeout(resolve, 80);
                         }
                     } else {
-                        setTimeout(check, 50);
+                        setTimeout(check, 40);
                     }
                 };
                 check();
@@ -1143,7 +1525,6 @@ ipcMain.handle('export-pdf', async (event, data) => {
                   text-align: center;
                   color: #777;
                 }
-                /* 1ページ目（表紙）のときはフッター全体を非表示 */
                 .page-1 .footer-container,
                 [data-page-number="1"] {
                   visibility: hidden;
@@ -1162,7 +1543,7 @@ ipcMain.handle('export-pdf', async (event, data) => {
             },
         });
 
-        fsSync.writeFileSync(finalPath, pdfBuffer);
+        await fs.writeFile(finalPath, pdfBuffer);
         lastSaveDir = path.dirname(finalPath);
 
         return { success: true, filePath: finalPath };
@@ -1173,19 +1554,21 @@ ipcMain.handle('export-pdf', async (event, data) => {
         if (printWin && !printWin.isDestroyed()) {
             printWin.close();
         }
+        if (tempHtmlPath) {
+            fs.unlink(tempHtmlPath).catch(() => {});
+        }
     }
 });
 
 // --- Chat History IPC ---
-const CHAT_HISTORY_FILE = path.join(app.getPath('userData'), 'chat_history.json');
-
 ipcMain.handle('chat:loadHistory', async () => {
     try {
         const data = await fs.readFile(CHAT_HISTORY_FILE, 'utf8');
-        return JSON.parse(data);
+        const parsed = JSON.parse(data);
+        return Array.isArray(parsed) ? parsed : [];
     } catch (error) {
         if (error.code === 'ENOENT') {
-            return []; // ファイルがない場合は空配列
+            return [];
         }
         console.error('Failed to load chat history:', error);
         return [];
@@ -1193,8 +1576,9 @@ ipcMain.handle('chat:loadHistory', async () => {
 });
 
 ipcMain.handle('chat:saveHistory', async (event, history) => {
+    if (!Array.isArray(history)) return false;
     try {
-        await fs.writeFile(CHAT_HISTORY_FILE, JSON.stringify(history), 'utf8');
+        await writeFileAtomic(CHAT_HISTORY_FILE, JSON.stringify(history));
         return true;
     } catch (error) {
         console.error('Failed to save chat history:', error);
@@ -1202,120 +1586,95 @@ ipcMain.handle('chat:saveHistory', async (event, history) => {
     }
 });
 
-// 環境変数またはadditionalDataからファイルパスを取得（npmラッパー対策）
-// process.argv は npm run 経由だと握りつぶされるため使用しない
-function getFilePathFromEnvOrData(envFile, additionalData) {
-    let filePath = null;
-
-    // 1. 環境変数を優先（初回起動時、または2つ目のインスタンス自身）
-    if (envFile && typeof envFile === 'string' && envFile.trim().length > 0) {
-        filePath = envFile.trim();
-    }
-    // 2. additionalData（2つ目のインスタンスから送られてきたデータ）
-    else if (additionalData && additionalData.filepath && typeof additionalData.filepath === 'string') {
-        filePath = additionalData.filepath;
-    }
-
-    if (filePath) {
-        try {
-            if (fsSync.existsSync(filePath) && fsSync.statSync(filePath).isFile()) {
-                return filePath;
+// --- UI準備完了通知を受け取り、待機中の外部ファイルをすべて送信 ---
+ipcMain.on('ui-ready', async (event) => {
+    isRendererReady = true;
+    if (pendingOpenFiles.length > 0) {
+        const filesToOpen = [...pendingOpenFiles];
+        pendingOpenFiles = [];
+        for (const fp of filesToOpen) {
+            const data = await loadFileContent(fp);
+            if (data && !event.sender.isDestroyed()) {
+                event.sender.send('open-external-file', data);
             }
-        } catch (e) {
-            // アクセスエラー等は無視
         }
-    }
-    return null;
-}
-
-
-let pendingOpenData = null; // レンダラー準備完了までデータを保持するための変数
-
-// ファイルを読み込んでデータオブジェクトを返す（送信はしない）
-async function loadFileContent(filePath) {
-    if (!filePath) return null;
-    try {
-        const content = await fs.readFile(filePath, 'utf8');
-        const fileName = path.basename(filePath);
-        return { fileName, content, filePath };
-    } catch (e) {
-        console.error('File read error:', e);
-        return null;
-    }
-}
-
-// UIからの準備完了通知を受け取る
-ipcMain.on('ui-ready', (event) => {
-    if (pendingOpenData) {
-        event.sender.send('open-external-file', pendingOpenData);
-        pendingOpenData = null; // 送信後はクリア
     }
 });
 
-// シングルインスタンスロック
-// 2つ目のインスタンスが起動した際、環境変数 (AHME_OPEN_FILE) を1つ目に渡す
-const additionalData = { filepath: process.env.AHME_OPEN_FILE };
+// --- シングルインスタンスロック（サーバー起動前に最優先実行） ---
+const initialLaunchFiles = extractFilePaths(
+    process.argv,
+    process.cwd(),
+    process.env.AHME_OPEN_FILE,
+    null
+);
+const additionalData = {
+    files: initialLaunchFiles,
+    filepath: initialLaunchFiles[0] || process.env.AHME_OPEN_FILE || null,
+    cwd: process.cwd(),
+};
 const gotTheLock = app.requestSingleInstanceLock(additionalData);
 
 if (!gotTheLock) {
-    app.quit();
+    // 既存インスタンスへファイル情報を渡した直後に正常終了（exit code 0）
+    app.exit(0);
 } else {
-    app.on('second-instance', async (event, commandLine, workingDirectory, additionalData) => {
-        // すでにインスタンスがある場合、ウィンドウにフォーカス
-        const wins = BrowserWindow.getAllWindows();
-        if (wins.length > 0) {
-            const win = wins[0];
-            if (win.isMinimized()) win.restore();
-            win.focus();
-
-            // additionalData からファイルパスを取得して開く
-            const filePath = getFilePathFromEnvOrData(null, additionalData);
-            if (filePath) {
-                const data = await loadFileContent(filePath);
-                if (data) {
-                    win.webContents.send('open-external-file', data);
-                }
-            }
+    app.on('second-instance', async (_event, commandLine, workingDirectory, receivedData) => {
+        focusMainWindow();
+        const files = extractFilePaths(commandLine, workingDirectory, null, receivedData);
+        if (files.length > 0) {
+            await enqueueOrSendFiles(files);
         }
     });
 
     app.whenReady().then(async () => {
-        // 初回起動時のファイルチェック（環境変数から）
-        const filePath = getFilePathFromEnvOrData(process.env.AHME_OPEN_FILE, null);
-        if (filePath) {
-            // まだウィンドウもIPCもないため、データを保持しておく
-            pendingOpenData = await loadFileContent(filePath);
+        if (initialLaunchFiles.length > 0) {
+            pendingOpenFiles.push(...initialLaunchFiles);
         }
 
-        createWindow();
+        await createWindow();
 
         app.on('activate', () => {
-            if (BrowserWindow.getAllWindows().length === 0) {
+            if (!mainWindow || mainWindow.isDestroyed()) {
                 createWindow();
+            } else {
+                focusMainWindow();
             }
         });
     });
-}
 
+    app.on('will-quit', () => {
+        isShuttingDown = true;
+        stopNextServer();
+    });
 
-app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') {
+    app.on('window-all-closed', () => {
+        if (process.platform !== 'darwin') {
+            app.quit();
+        }
+    });
+
+    const handleSignal = () => {
+        isShuttingDown = true;
+        stopNextServer();
         app.quit();
-    }
-});
+    };
+    process.on('SIGINT', handleSignal);
+    process.on('SIGTERM', handleSignal);
+}
 
 // --- 右クリックメニューの制御 ---
 ipcMain.on('show-context-menu', (event) => {
     const template = [
         { role: 'cut', label: '切り取り' },
         { role: 'copy', label: 'コピー' },
-        { role: 'paste', label: '貼り付け' }, // ← シンプルにこれだけに戻す
+        { role: 'paste', label: '貼り付け' },
         { type: 'separator' },
         { role: 'selectAll', label: 'すべて選択' }
     ];
     const menu = Menu.buildFromTemplate(template);
     const win = BrowserWindow.fromWebContents(event.sender);
-    if (win) {
+    if (win && !win.isDestroyed()) {
         menu.popup({ window: win });
     }
 });

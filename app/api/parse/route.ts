@@ -1,15 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
+import { createRequire } from "module";
 
-/**
- * POST /api/parse
- * multipart/form-data でファイルを受信し、テキストを抽出して返却する。
- *
- * 対応形式: .txt, .md, .csv, .json, .log, .pdf, コード系各種
- * 拡張子なし: テキストとして読み込みを試みる
- * レスポンス: { filename, text, size, truncated? }
- */
-
+export const runtime = "nodejs";
 export const maxDuration = 60;
+
+const requireFromHere = createRequire(import.meta.url);
 
 // テキスト系ファイルの拡張子
 const TEXT_EXTENSIONS = new Set([
@@ -27,11 +22,16 @@ function getExtension(filename: string): string {
     return dot >= 0 ? filename.slice(dot).toLowerCase() : "";
 }
 
+function getErrorMessage(error: unknown): string {
+    if (error instanceof Error) return error.message;
+    return String(error);
+}
+
 export async function POST(req: NextRequest) {
     try {
-        // Content-Length チェック
+        // Content-Length チェック（multipart オーバーヘッド分として +1MB の余裕を持たせる）
         const contentLength = parseInt(req.headers.get("content-length") || "0", 10);
-        if (contentLength > MAX_FILE_SIZE) {
+        if (contentLength > MAX_FILE_SIZE + 1024 * 1024) {
             return NextResponse.json(
                 { error: `ファイルが大きすぎます（上限: ${MAX_FILE_SIZE / 1024 / 1024}MB）` },
                 { status: 413 }
@@ -41,10 +41,11 @@ export async function POST(req: NextRequest) {
         let formData: FormData;
         try {
             formData = await req.formData();
-        } catch (e: any) {
-            console.error("[Parse API] formData error:", e.message);
+        } catch (e: unknown) {
+            const msg = getErrorMessage(e);
+            console.error("[Parse API] formData error:", msg);
             return NextResponse.json(
-                { error: `リクエスト解析エラー: ${e.message}` },
+                { error: `リクエスト解析エラー: ${msg}` },
                 { status: 400 }
             );
         }
@@ -73,47 +74,45 @@ export async function POST(req: NextRequest) {
         let text: string;
 
         if (ext === ".pdf") {
-            // ── PDF: pdf-parse v1.1.1 (worker不要, シンプルな関数呼び出し) ──
             try {
-                // pdf-parse v1 の index.js はテストファイルを読むバグがあるため
-                // lib/pdf-parse.js を直接 require する
-                const pdfParse = require("pdf-parse/lib/pdf-parse.js");
+                // pdf-parse v1 の index.js はテストファイルを読むバグがあるため lib/pdf-parse.js を直接ロード
+                const pdfParse = requireFromHere("pdf-parse/lib/pdf-parse.js") as (
+                    buf: Buffer
+                ) => Promise<{ text?: string; numpages?: number }>;
                 const buffer = Buffer.from(await file.arrayBuffer());
                 const data = await pdfParse(buffer);
                 text = data.text || "";
                 console.log(`[Parse API] PDF parsed: ${data.numpages} pages, ${text.length} chars`);
-            } catch (pdfError: any) {
-                console.error("[Parse API] PDF parse error:", pdfError.message, pdfError.stack?.substring(0, 300));
+            } catch (pdfError: unknown) {
+                const msg = getErrorMessage(pdfError);
+                console.error("[Parse API] PDF parse error:", msg);
                 return NextResponse.json(
-                    { error: `PDFの解析に失敗しました: ${pdfError.message}` },
+                    { error: `PDFの解析に失敗しました: ${msg}` },
                     { status: 500 }
                 );
             }
         } else if (TEXT_EXTENSIONS.has(ext)) {
-            // ── テキスト系: そのまま読み取り ──
             try {
                 text = await file.text();
-            } catch (textError: any) {
+            } catch (textError: unknown) {
                 return NextResponse.json(
-                    { error: `テキスト読み取りエラー: ${textError.message}` },
+                    { error: `テキスト読み取りエラー: ${getErrorMessage(textError)}` },
                     { status: 500 }
                 );
             }
         } else if (ext === "") {
-            // ── 拡張子なし: テキストとして読み込みを試みる ──
             try {
                 text = await file.text();
-                // バイナリかどうか簡易チェック（NULバイトの有無）
                 if (text.includes("\0")) {
                     return NextResponse.json(
-                        { error: `バイナリファイルのようです。テキストファイルまたはPDFを添付してください。` },
+                        { error: "バイナリファイルのようです。テキストファイルまたはPDFを添付してください。" },
                         { status: 400 }
                     );
                 }
                 console.log(`[Parse API] No extension, read as text: ${text.length} chars`);
-            } catch (e: any) {
+            } catch (e: unknown) {
                 return NextResponse.json(
-                    { error: `ファイル読み取りエラー: ${e.message}` },
+                    { error: `ファイル読み取りエラー: ${getErrorMessage(e)}` },
                     { status: 500 }
                 );
             }
@@ -127,7 +126,6 @@ export async function POST(req: NextRequest) {
             );
         }
 
-        // テキスト切り詰め
         let truncated = false;
         if (text.length > MAX_TEXT_LENGTH) {
             text = text.slice(0, MAX_TEXT_LENGTH);
@@ -143,10 +141,10 @@ export async function POST(req: NextRequest) {
             size,
             truncated,
         });
-    } catch (error: any) {
+    } catch (error: unknown) {
         console.error("[Parse API] Unexpected error:", error);
         return NextResponse.json(
-            { error: `予期せぬエラー: ${error.message}` },
+            { error: `予期せぬエラー: ${getErrorMessage(error)}` },
             { status: 500 }
         );
     }

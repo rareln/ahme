@@ -5,13 +5,16 @@
   "description": "",
   "main": "main.js",
   "scripts": {
+    "prepare-monaco": "node -e \"const fs=require('fs'),p=require('path');const src=p.join('node_modules','monaco-editor','min','vs'),dst=p.join('public','monaco','vs');if(fs.existsSync(src)){fs.rmSync(dst,{recursive:true,force:true});fs.cpSync(src,dst,{recursive:true});}\"",
+    "postinstall": "npm run prepare-monaco",
     "dev": "next dev -p 3002",
+    "prebuild": "npm run prepare-monaco",
     "build": "next build",
     "start": "next start -p 3002",
     "lint": "eslint",
     "electron": "electron . --no-sandbox",
-    "dev:all": "concurrently \"npm run dev\" \"wait-on http://localhost:3002 && electron . --no-sandbox\"",
-    "start:all": "concurrently \"npm run start\" \"wait-on http://localhost:3002 && npm run electron\""
+    "dev:all": "concurrently --kill-others \"npm run dev\" \"wait-on http://localhost:3002 && npm run electron\"",
+    "start:all": "electron . --no-sandbox"
   },
   "dependencies": {
     "@monaco-editor/react": "^4.7.0",

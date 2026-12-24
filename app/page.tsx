@@ -13,6 +13,8 @@ import {
   Panel,
   Separator as PanelResizeHandle,
   type GroupImperativeHandle,
+  type Layout,
+  type PanelImperativeHandle,
 } from "react-resizable-panels";
 import AiPanel from "@/components/AiPanel";
 import { EditorProvider, useEditorContext } from "@/components/EditorContext";
@@ -36,6 +38,17 @@ import {
   resolveVideoPromptModel,
   splitIntoVideoScenes,
 } from "@/lib/videoPromptGenerator";
+import type { ExternalOpenFileData } from "@/types/electron";
+
+interface PersistedTabData extends TabData {
+  needsDiskReload?: boolean;
+}
+
+/** エラーオブジェクトから表示用メッセージを取得 */
+function getErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
 
 /** ユニークID生成 */
 function generateId(): string {
@@ -67,7 +80,7 @@ function createNewTab(currentTabs: TabData[]): TabData {
 
 /** セッションデータの型 */
 interface SessionData {
-  tabs: TabData[];
+  tabs: PersistedTabData[];
   activeTabId: string;
   settings: AppSettings;
   tabCounter: number;
@@ -77,13 +90,27 @@ interface SessionData {
 
 const SESSION_KEY = "ahme-session";
 const PANEL_LAYOUT_KEY = "ahme-panel-layout";
+const DEFAULT_TWO_PANE_LAYOUT: Layout = { "editor-panel": 65, "ai-panel": 35 };
 
-/** セッションをlocalStorageに保存 */
+/** セッションをlocalStorageに保存（容量超過時は未変更の大容量ディスクタブ本文を省いて再保存） */
 function saveSession(data: SessionData) {
   try {
     localStorage.setItem(SESSION_KEY, JSON.stringify(data));
   } catch (e) {
-    console.error("セッション保存に失敗:", e);
+    // QuotaExceededError 時は未変更のファイル紐付け済みタブ本文を省略して設定・未保存タブを保護
+    try {
+      const compacted: SessionData = {
+        ...data,
+        tabs: data.tabs.map((t) =>
+          !t.isModified && t.filePath && t.content.length > 50_000
+            ? { ...t, content: "", needsDiskReload: true }
+            : t
+        ),
+      };
+      localStorage.setItem(SESSION_KEY, JSON.stringify(compacted));
+    } catch (fallbackErr) {
+      console.error("セッション保存に失敗:", e, fallbackErr);
+    }
   }
 }
 
@@ -99,44 +126,77 @@ function loadSession(): SessionData | null {
   }
 }
 
+function isValidTwoPaneLayout(value: unknown): value is Layout {
+  if (!value || typeof value !== "object") return false;
+  const rec = value as Record<string, unknown>;
+  const editorSize = rec["editor-panel"];
+  const aiSize = rec["ai-panel"];
+  return (
+    typeof editorSize === "number" &&
+    typeof aiSize === "number" &&
+    Number.isFinite(editorSize) &&
+    Number.isFinite(aiSize) &&
+    editorSize >= 20 &&
+    aiSize >= 15 &&
+    aiSize <= 80
+  );
+}
+
 /** パネルレイアウトをlocalStorageから復元（SSRセーフ） */
-function loadPanelLayout(): any | undefined {
+function loadPanelLayout(): Layout | undefined {
   if (typeof window === "undefined") return undefined;
   try {
     const raw = localStorage.getItem(PANEL_LAYOUT_KEY);
     if (!raw) return undefined;
-    return JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
+    return isValidTwoPaneLayout(parsed) ? parsed : undefined;
   } catch {
     return undefined;
   }
 }
 
-/** パネルレイアウトをlocalStorageに保存 */
-function savePanelLayout(layout: any) {
+/** パネルレイアウトをlocalStorageに保存（2ペイン有効時のみ保存） */
+function savePanelLayout(layout: Layout) {
+  if (!isValidTwoPaneLayout(layout)) return;
   try {
     localStorage.setItem(PANEL_LAYOUT_KEY, JSON.stringify(layout));
   } catch { /* ignore */ }
 }
 
 /** ElectronのIPC APIを呼び出す */
-async function openFileDialog() {
-  return (window as any).electronAPI.openFile();
+async function openFileDialog(): Promise<string | null> {
+  if (!window.electronAPI?.openFile) {
+    throw new Error("Electron API が利用できません");
+  }
+  return window.electronAPI.openFile();
 }
 
-async function saveFileDialog(defaultName?: string) {
-  return (window as any).electronAPI.getSavePath(defaultName);
+async function saveFileDialog(defaultName?: string): Promise<string | null> {
+  if (!window.electronAPI?.getSavePath) {
+    throw new Error("Electron API が利用できません");
+  }
+  return window.electronAPI.getSavePath(defaultName);
 }
 
-async function readTextFile(path: string) {
-  return (window as any).electronAPI.readFile(path);
+async function readTextFile(path: string): Promise<string> {
+  if (!window.electronAPI?.readFile) {
+    throw new Error("Electron API が利用できません");
+  }
+  return window.electronAPI.readFile(path);
 }
 
-async function writeTextFile(path: string, content: string) {
-  return (window as any).electronAPI.writeFile(path, content);
+async function writeTextFile(path: string, content: string): Promise<boolean> {
+  if (!window.electronAPI?.writeFile) {
+    throw new Error("Electron API が利用できません");
+  }
+  return window.electronAPI.writeFile(path, content);
 }
 
 async function exportPdfFile(data: { markdown: string; title?: string; defaultPath?: string }) {
-  return (window as any).electronAPI.exportPdf(data);
+  if (!window.electronAPI?.exportPdf) {
+    throw new Error("Electron API が利用できません");
+  }
+  return window.electronAPI.exportPdf(data);
 }
 
 /** ファイルパスからファイル名を取得 */
@@ -144,11 +204,21 @@ function getFileName(filePath: string): string {
   return filePath.split("/").pop() ?? filePath;
 }
 
+/** ファイル名に使えない文字を除去 */
+function sanitizeFileName(raw: string): string {
+  return raw
+    .replace(/^#+\s*/, "")
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 40);
+}
+
 /** ファイル拡張子から言語モードを推定 */
 function getLanguageFromPath(filePath: string): string {
   const ext = filePath.split(".").pop()?.toLowerCase() ?? "";
   const map: Record<string, string> = {
-    md: "markdown", txt: "plaintext",
+    md: "markdown", markdown: "markdown", txt: "plaintext",
     js: "javascript", jsx: "javascript",
     ts: "typescript", tsx: "typescript",
     json: "json", html: "html", css: "css",
@@ -177,6 +247,38 @@ interface VideoPromptState {
   isSelection: boolean;
 }
 
+function getInitialSessionState(): {
+  tabs: PersistedTabData[];
+  activeTabId: string;
+  settings: AppSettings;
+  aiEnabled: boolean;
+  scrollPositions: Record<string, number>;
+} {
+  if (typeof window === "undefined") {
+    const initialTab = createNewTab([]);
+    return {
+      tabs: [initialTab],
+      activeTabId: initialTab.id,
+      settings: DEFAULT_SETTINGS,
+      aiEnabled: true,
+      scrollPositions: {},
+    };
+  }
+  const session = loadSession();
+  const tabs = session?.tabs?.length ? session.tabs : [createNewTab([])];
+  const activeTabId =
+    session?.activeTabId && tabs.some((t) => t.id === session.activeTabId)
+      ? session.activeTabId
+      : tabs[0].id;
+  return {
+    tabs,
+    activeTabId,
+    settings: session?.settings ?? DEFAULT_SETTINGS,
+    aiEnabled: session?.aiEnabled ?? true,
+    scrollPositions: session?.scrollPositions ?? {},
+  };
+}
+
 export default function Home() {
   return (
     <EditorProvider>
@@ -192,46 +294,52 @@ function HomeContent() {
   const [isMounted, setIsMounted] = useState(false);
   useEffect(() => { setIsMounted(true); }, []);
 
-  // --- セッション復元 ---
-  const [tabs, setTabs] = useState<TabData[]>(() => {
-    if (typeof window === "undefined") return [createNewTab([])];
-    const session = loadSession();
-    if (session?.tabs?.length) {
-      return session.tabs;
-    }
-    return [createNewTab([])];
-  });
+  // --- セッション復元（タブと activeTabId を整合的に初期化） ---
+  const initialRef = useRef<ReturnType<typeof getInitialSessionState> | null>(null);
+  if (!initialRef.current) {
+    initialRef.current = getInitialSessionState();
+  }
 
-  const [activeTabId, setActiveTabId] = useState<string>(() => {
-    if (typeof window === "undefined") return "";
-    const session = loadSession();
-    if (session?.activeTabId && session.tabs.some((t) => t.id === session.activeTabId)) {
-      return session.activeTabId;
-    }
-    return "";
-  });
+  const [tabs, setTabs] = useState<PersistedTabData[]>(() => initialRef.current!.tabs);
+  const [activeTabId, setActiveTabId] = useState<string>(() => initialRef.current!.activeTabId);
+  const [settings, setSettings] = useState<AppSettings>(() => initialRef.current!.settings);
+  const [aiEnabled, setAiEnabled] = useState<boolean>(() => initialRef.current!.aiEnabled);
+  const [scrollPositions, setScrollPositions] = useState<Record<string, number>>(
+    () => initialRef.current!.scrollPositions
+  );
 
-  const [settings, setSettings] = useState<AppSettings>(() => {
-    if (typeof window === "undefined") return DEFAULT_SETTINGS;
-    const session = loadSession();
-    return session?.settings ?? DEFAULT_SETTINGS;
-  });
-
+  // 大容量保護のため本文を省略した未変更タブをディスクから自動再読込
   useEffect(() => {
-    if (!activeTabId || !tabs.some((t) => t.id === activeTabId)) {
-      setActiveTabId(tabs[0]?.id ?? "");
-    }
+    const tabsToReload = initialRef.current?.tabs.filter((t) => t.needsDiskReload && t.filePath) ?? [];
+    if (tabsToReload.length === 0) return;
+
+    let cancelled = false;
+    (async () => {
+      for (const tab of tabsToReload) {
+        if (cancelled || !tab.filePath) break;
+        try {
+          const content = await readTextFile(tab.filePath);
+          if (cancelled) break;
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.id === tab.id ? { ...t, content, needsDiskReload: false } : t
+            )
+          );
+        } catch (err) {
+          console.error("[Session] Failed to reload compacted tab:", tab.filePath, err);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // --- UI状態 ---
   const [cursorLine, setCursorLine] = useState(1);
   const [cursorColumn, setCursorColumn] = useState(1);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [aiEnabled, setAiEnabled] = useState(() => {
-    if (typeof window === "undefined") return true;
-    const session = loadSession();
-    return session?.aiEnabled ?? true;
-  });
   const [searchTrigger, setSearchTrigger] = useState(0);
   const [replaceTrigger, setReplaceTrigger] = useState(0);
   const [closingTabId, setClosingTabId] = useState<string | null>(null);
@@ -253,9 +361,11 @@ function HomeContent() {
   );
 
   // --- 翻訳状態・AIモデル参照 ---
+  const [selectedAiModel, setSelectedAiModel] = useState<string>("");
   const selectedAiModelRef = useRef<string>("");
   const handleSelectedModelChange = useCallback((model: string) => {
     selectedAiModelRef.current = model;
+    setSelectedAiModel(model);
   }, []);
 
   const [translationState, setTranslationState] = useState<TranslationState | null>(null);
@@ -285,33 +395,53 @@ function HomeContent() {
     };
   }, []);
 
-  // --- スクロール位置の管理 ---
-  const [scrollPositions, setScrollPositions] = useState<Record<string, number>>(() => {
-    if (typeof window === "undefined") return {};
-    const session = loadSession();
-    return session?.scrollPositions ?? {};
-  });
   const scrollPositionsRef = useRef(scrollPositions);
   scrollPositionsRef.current = scrollPositions;
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
 
-  // --- パネル比率の保存・復元 ---
-  const panelGroupRef = useRef<any>(null);
-  const [layout, setLayout] = useState<any | undefined>(undefined);
+  // --- パネル比率の保存・復元（AIトグル時にエディタ・AIパネルを再マウントしない） ---
+  const panelGroupRef = useRef<GroupImperativeHandle | null>(null);
+  const aiPanelRef = useRef<PanelImperativeHandle | null>(null);
+  const savedTwoPaneLayoutRef = useRef<Layout>(DEFAULT_TWO_PANE_LAYOUT);
+  const [initialPanelLayout, setInitialPanelLayout] = useState<Layout | undefined>(undefined);
   const [panelsMounted, setPanelsMounted] = useState(false);
 
   useEffect(() => {
-    const saved = loadPanelLayout();
-    if (saved) setLayout(saved);
+    const saved = loadPanelLayout() ?? DEFAULT_TWO_PANE_LAYOUT;
+    savedTwoPaneLayoutRef.current = saved;
+    setInitialPanelLayout(
+      initialRef.current?.aiEnabled === false
+        ? { "editor-panel": 100, "ai-panel": 0 }
+        : saved
+    );
     setPanelsMounted(true);
   }, []);
 
-  const handlePanelLayoutChanged = useCallback((layout: any) => {
-    savePanelLayout(layout);
+  const handlePanelLayoutChanged = useCallback((nextLayout: Layout) => {
+    if (isValidTwoPaneLayout(nextLayout)) {
+      savedTwoPaneLayoutRef.current = nextLayout;
+      savePanelLayout(nextLayout);
+    }
   }, []);
 
-  // --- セッション自動保存 ---
+  const handleToggleAi = useCallback(() => {
+    setAiEnabled((prev) => {
+      const next = !prev;
+      const aiPanel = aiPanelRef.current;
+      if (aiPanel) {
+        if (next) {
+          const targetAiSize = savedTwoPaneLayoutRef.current["ai-panel"] ?? 35;
+          aiPanel.resize(`${targetAiSize}%`);
+        } else {
+          aiPanel.collapse();
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  // --- セッション自動保存（変更時デバウンス + 終了前フラッシュ） ---
   const tabsRef = useRef(tabs);
   const activeTabIdRef = useRef(activeTabId);
   const settingsRef = useRef(settings);
@@ -321,33 +451,43 @@ function HomeContent() {
   settingsRef.current = settings;
   aiEnabledRef.current = aiEnabled;
 
-  useEffect(() => {
-    const doSave = () => {
-      saveSession({
-        tabs: tabsRef.current,
-        activeTabId: activeTabIdRef.current,
-        settings: settingsRef.current,
-        tabCounter: 0,
-        aiEnabled: aiEnabledRef.current,
-        scrollPositions: scrollPositionsRef.current,
-      });
-    };
-
-    window.addEventListener("beforeunload", doSave);
-    const interval = setInterval(doSave, 5000);
-
-    return () => {
-      window.removeEventListener("beforeunload", doSave);
-      clearInterval(interval);
-    };
+  const persistCurrentSession = useCallback(() => {
+    saveSession({
+      tabs: tabsRef.current,
+      activeTabId: activeTabIdRef.current,
+      settings: settingsRef.current,
+      tabCounter: 0,
+      aiEnabled: aiEnabledRef.current,
+      scrollPositions: scrollPositionsRef.current,
+    });
   }, []);
+
+  useEffect(() => {
+    if (!isMounted) return;
+    const timer = setTimeout(persistCurrentSession, 1200);
+    return () => clearTimeout(timer);
+  }, [isMounted, tabs, activeTabId, settings, aiEnabled, scrollPositions, persistCurrentSession]);
+
+  useEffect(() => {
+    const handleBeforeUnload = () => persistCurrentSession();
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        persistCurrentSession();
+      }
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [persistCurrentSession]);
 
   // --- タブ操作 ---
   const handleAddTab = useCallback(() => {
-    setTabs((prev) => {
-      const newTab = createNewTab(prev);
-      return [...prev, newTab];
-    });
+    const newTab = createNewTab(tabsRef.current);
+    setTabs((prev) => [...prev, newTab]);
+    setActiveTabId(newTab.id);
   }, []);
 
   const doCloseTab = useCallback((id: string) => {
@@ -394,6 +534,7 @@ function HomeContent() {
 
         let newTitle = t.title;
         const isUntitled = /^無題\(\d+\)$/.test(t.title) || t.title === "無題";
+        const isEmptyUntitled = !t.filePath && newContent.trim().length === 0;
 
         if (isUntitled) {
           if (newContent.trim().length > 0) {
@@ -403,8 +544,7 @@ function HomeContent() {
             }
           }
         } else if (
-          newContent.trim().length === 0 &&
-          !t.filePath &&
+          isEmptyUntitled &&
           !t.title.startsWith("[EN] ") &&
           !t.title.startsWith("[JA] ") &&
           !t.title.startsWith("[Minimax] ")
@@ -412,7 +552,12 @@ function HomeContent() {
           newTitle = "無題";
         }
 
-        return { ...t, content: newContent, title: newTitle, isModified: true };
+        return {
+          ...t,
+          content: newContent,
+          title: newTitle,
+          isModified: !isEmptyUntitled,
+        };
       })
     );
   }, []);
@@ -427,6 +572,25 @@ function HomeContent() {
     try {
       const filePath = await openFileDialog();
       if (!filePath) return;
+
+      const existing = tabsRef.current.find((t) => t.filePath === filePath);
+      if (existing) {
+        if (!existing.isModified) {
+          const freshContent = await readTextFile(filePath);
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.id === existing.id
+                ? { ...t, content: freshContent, needsDiskReload: false }
+                : t
+            )
+          );
+        } else {
+          showNotice("info", `すでに開いているタブへ移動しました（未保存の変更を保持）: ${existing.title}`, 3500);
+        }
+        setActiveTabId(existing.id);
+        return;
+      }
+
       const content = await readTextFile(filePath);
       const fileName = getFileName(filePath);
       const lang = getLanguageFromPath(filePath);
@@ -440,10 +604,50 @@ function HomeContent() {
       };
       setTabs((prev) => [...prev, newTab]);
       setActiveTabId(newTab.id);
-    } catch (e) {
+    } catch (e: unknown) {
       console.error("ファイルを開く際にエラー:", e);
+      showNotice("error", `ファイルを開けませんでした: ${getErrorMessage(e)}`, 5000);
     }
-  }, []);
+  }, [showNotice]);
+
+  const handleSaveAs = useCallback(async (tabId?: string) => {
+    const id = tabId || activeTabIdRef.current;
+    const tab = tabsRef.current.find((t) => t.id === id);
+    if (!tab) return false;
+
+    try {
+      let defaultName: string;
+      if (tab.filePath) {
+        defaultName = getFileName(tab.filePath);
+      } else {
+        const firstLine = tab.content.split("\n")[0].trim();
+        const sanitized = sanitizeFileName(firstLine);
+        defaultName = `${sanitized || "無題"}.txt`;
+      }
+      const dirPath = tab.filePath ? tab.filePath.split("/").slice(0, -1).join("/") : undefined;
+      const defaultPath = dirPath ? `${dirPath}/${defaultName}` : defaultName;
+      const filePath = await saveFileDialog(defaultPath);
+      if (!filePath) return false;
+
+      await writeTextFile(filePath, tab.content);
+      const fileName = getFileName(filePath);
+      const lang = getLanguageFromPath(filePath);
+
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === tab.id
+            ? { ...t, title: fileName, filePath, language: lang, isModified: false, needsDiskReload: false }
+            : t
+        )
+      );
+      showNotice("success", `保存しました: ${fileName}`, 2500);
+      return true;
+    } catch (e: unknown) {
+      console.error("別名保存エラー:", e);
+      showNotice("error", `保存に失敗しました: ${getErrorMessage(e)}`, 5000);
+      return false;
+    }
+  }, [showNotice]);
 
   const handleSave = useCallback(async (tabId?: string) => {
     const id = tabId || activeTabIdRef.current;
@@ -461,46 +665,17 @@ function HomeContent() {
           );
           return true;
         }
+        showNotice("error", "ファイルの保存に失敗しました。", 4500);
         return false;
-      } catch (e) {
+      } catch (e: unknown) {
         console.error("保存エラー:", e);
+        showNotice("error", `保存エラー: ${getErrorMessage(e)}`, 5000);
         return false;
       }
     } else {
       return await handleSaveAs(id);
     }
-  }, []);
-
-  const handleSaveAs = useCallback(async (tabId?: string) => {
-    const id = tabId || activeTabIdRef.current;
-    const tab = tabsRef.current.find((t) => t.id === id);
-    if (!tab) return false;
-
-    try {
-      const firstLine = tab.content.split("\n")[0].trim();
-      const defaultName = (firstLine.length > 0 ? firstLine.slice(0, 20) : "無題") + ".txt";
-      const dirPath = tab.filePath ? tab.filePath.split('/').slice(0, -1).join('/') : undefined;
-      const defaultPath = dirPath ? `${dirPath}/${defaultName}` : defaultName;
-      const filePath = await saveFileDialog(defaultPath);
-      if (!filePath) return false;
-
-      await writeTextFile(filePath, tab.content);
-      const fileName = getFileName(filePath);
-      const lang = getLanguageFromPath(filePath);
-
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.id === tab.id
-            ? { ...t, title: fileName, filePath, language: lang, isModified: false }
-            : t
-        )
-      );
-      return true;
-    } catch (e) {
-      console.error("別名保存エラー:", e);
-      return false;
-    }
-  }, []);
+  }, [handleSaveAs, showNotice]);
 
   const handleExportPdf = useCallback(async () => {
     const id = activeTabIdRef.current;
@@ -511,9 +686,7 @@ function HomeContent() {
       const firstLine = tab.content.split("\n")[0].replace(/^#+\s*/, "").trim();
       const baseName = tab.filePath
         ? getFileName(tab.filePath).replace(/\.(md|txt|markdown)$/i, "")
-        : firstLine.length > 0
-          ? firstLine.slice(0, 20)
-          : tab.title || "無題";
+        : sanitizeFileName(firstLine) || tab.title || "無題";
       const defaultName = `${baseName}.pdf`;
       const dirPath = tab.filePath ? tab.filePath.split("/").slice(0, -1).join("/") : undefined;
       const defaultPath = dirPath ? `${dirPath}/${defaultName}` : defaultName;
@@ -532,9 +705,9 @@ function HomeContent() {
       } else {
         showNotice("error", `PDF出力エラー: ${result.error || "不明なエラー"}`, 5000);
       }
-    } catch (e: any) {
+    } catch (e: unknown) {
       console.error("PDFエクスポートエラー:", e);
-      showNotice("error", `PDF出力エラー: ${e?.message || "不明なエラー"}`, 5000);
+      showNotice("error", `PDF出力エラー: ${getErrorMessage(e) || "不明なエラー"}`, 5000);
     }
   }, [showNotice]);
 
@@ -553,7 +726,6 @@ function HomeContent() {
       const sourceTab = tabsRef.current.find((t) => t.id === sourceTabId);
       if (!sourceTab) return;
 
-      // 現在のタブに選択範囲があれば選択テキスト、なければドキュメント全文を対象とする
       const editor = editorContext.getEditor();
       let selectedText = "";
       if (editor) {
@@ -591,18 +763,17 @@ function HomeContent() {
           selectedAiModelRef.current,
           availableModels
         );
-      } catch (err: any) {
+      } catch (err: unknown) {
         isTranslatingRef.current = false;
         translationAbortRef.current = null;
         showNotice(
           "error",
-          `翻訳エラー: ${err?.message || "翻訳モデルを取得できませんでした"}`,
+          `翻訳エラー: ${getErrorMessage(err) || "翻訳モデルを取得できませんでした"}`,
           6000
         );
         return;
       }
 
-      // 非破壊処理：元のタブには一切触れず、新しいタブを作成してアクティブ化
       const targetTabId = generateId();
       const newTab: TabData = {
         id: targetTabId,
@@ -627,6 +798,47 @@ function HomeContent() {
 
       let completedPrefix = "";
       let completedBlocks = 0;
+      let lastUsedModel = model;
+      let rafId: number | null = null;
+      let pendingContent: string | null = null;
+
+      const flushPendingContent = () => {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        if (pendingContent !== null) {
+          const contentToApply = pendingContent;
+          pendingContent = null;
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.id === targetTabId
+                ? { ...t, content: contentToApply, isModified: true }
+                : t
+            )
+          );
+        }
+      };
+
+      const scheduleLiveContent = (nextContent: string) => {
+        pendingContent = nextContent;
+        if (rafId === null) {
+          rafId = requestAnimationFrame(() => {
+            rafId = null;
+            if (pendingContent !== null) {
+              const contentToApply = pendingContent;
+              pendingContent = null;
+              setTabs((prev) =>
+                prev.map((t) =>
+                  t.id === targetTabId
+                    ? { ...t, content: contentToApply, isModified: true }
+                    : t
+                )
+              );
+            }
+          });
+        }
+      };
 
       try {
         for (let i = 0; i < chunks.length; i++) {
@@ -652,17 +864,7 @@ function HomeContent() {
             availableModels,
             signal: abortController.signal,
             onSanitizedUpdate: (liveSanitized) => {
-              const nextContent = joinTranslatedChunks(
-                completedPrefix,
-                liveSanitized
-              );
-              setTabs((prev) =>
-                prev.map((t) =>
-                  t.id === targetTabId
-                    ? { ...t, content: nextContent, isModified: true }
-                    : t
-                )
-              );
+              scheduleLiveContent(joinTranslatedChunks(completedPrefix, liveSanitized));
             },
             onRetryStatus: (retryStatus) => {
               setTranslationState((prev) =>
@@ -670,6 +872,14 @@ function HomeContent() {
               );
             },
           });
+
+          flushPendingContent();
+          lastUsedModel = repairedResult.usedModel;
+          if (repairedResult.usedFallbackModel) {
+            setTranslationState((prev) =>
+              prev ? { ...prev, model: repairedResult.usedModel } : null
+            );
+          }
 
           completedPrefix = joinTranslatedChunks(
             completedPrefix,
@@ -686,18 +896,19 @@ function HomeContent() {
           );
         }
 
-        // 最終チャンクの DOM / Monaco 反映を1フレーム待機してから状態を完了へ
         await new Promise<void>((resolve) =>
           requestAnimationFrame(() => resolve())
         );
 
         showNotice(
           "success",
-          `翻訳が完了しました (${getDirectionLabel(direction)} / モデル: ${model})`,
+          `翻訳が完了しました (${getDirectionLabel(direction)} / モデル: ${lastUsedModel})`,
           4500
         );
-      } catch (err: any) {
-        if (err?.name === "AbortError" || abortController.signal.aborted) {
+      } catch (err: unknown) {
+        flushPendingContent();
+        const isAbort = (err instanceof Error && err.name === "AbortError") || abortController.signal.aborted;
+        if (isAbort) {
           showNotice(
             "info",
             completedBlocks > 0
@@ -709,11 +920,14 @@ function HomeContent() {
           console.error("[Translation] Error:", err);
           showNotice(
             "error",
-            `翻訳エラー: ${err?.message || "不明なエラー"}`,
+            `翻訳エラー: ${getErrorMessage(err) || "不明なエラー"}`,
             6000
           );
         }
       } finally {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+        }
         isTranslatingRef.current = false;
         translationAbortRef.current = null;
         setTranslationState(null);
@@ -737,7 +951,6 @@ function HomeContent() {
       const sourceTab = tabsRef.current.find((t) => t.id === sourceTabId);
       if (!sourceTab) return;
 
-      // 現在のタブに選択範囲があれば選択テキスト、なければドキュメント全文を対象とする
       const editor = editorContext.getEditor();
       let selectedText = "";
       if (editor) {
@@ -774,18 +987,17 @@ function HomeContent() {
           selectedAiModelRef.current,
           availableModels
         );
-      } catch (err: any) {
+      } catch (err: unknown) {
         isGeneratingVideoPromptRef.current = false;
         videoPromptAbortRef.current = null;
         showNotice(
           "error",
-          `動画プロンプト生成エラー: ${err?.message || "モデルを取得できませんでした"}`,
+          `動画プロンプト生成エラー: ${getErrorMessage(err) || "モデルを取得できませんでした"}`,
           6000
         );
         return;
       }
 
-      // 非破壊処理：元のタブには一切触れず、新しい未保存タブ [Minimax] を作成してアクティブ化
       const targetTabId = generateId();
       const newTab: TabData = {
         id: targetTabId,
@@ -809,6 +1021,46 @@ function HomeContent() {
 
       let completedPrefix = "";
       let completedScenes = 0;
+      let rafId: number | null = null;
+      let pendingContent: string | null = null;
+
+      const flushPendingContent = () => {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        if (pendingContent !== null) {
+          const contentToApply = pendingContent;
+          pendingContent = null;
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.id === targetTabId
+                ? { ...t, content: contentToApply, isModified: true }
+                : t
+            )
+          );
+        }
+      };
+
+      const scheduleLiveContent = (nextContent: string) => {
+        pendingContent = nextContent;
+        if (rafId === null) {
+          rafId = requestAnimationFrame(() => {
+            rafId = null;
+            if (pendingContent !== null) {
+              const contentToApply = pendingContent;
+              pendingContent = null;
+              setTabs((prev) =>
+                prev.map((t) =>
+                  t.id === targetTabId
+                    ? { ...t, content: contentToApply, isModified: true }
+                    : t
+                )
+              );
+            }
+          });
+        }
+      };
 
       try {
         for (let i = 0; i < scenes.length; i++) {
@@ -829,20 +1081,11 @@ function HomeContent() {
             model,
             signal: abortController.signal,
             onFormattedUpdate: (liveFormatted) => {
-              const nextContent = joinVideoScenes(
-                completedPrefix,
-                liveFormatted
-              );
-              setTabs((prev) =>
-                prev.map((t) =>
-                  t.id === targetTabId
-                    ? { ...t, content: nextContent, isModified: true }
-                    : t
-                )
-              );
+              scheduleLiveContent(joinVideoScenes(completedPrefix, liveFormatted));
             },
           });
 
+          flushPendingContent();
           completedPrefix = joinVideoScenes(completedPrefix, formattedScene);
           completedScenes = i + 1;
 
@@ -855,7 +1098,6 @@ function HomeContent() {
           );
         }
 
-        // 最終シーンの DOM / Monaco 反映を1フレーム待機してから状態を完了へ
         await new Promise<void>((resolve) =>
           requestAnimationFrame(() => resolve())
         );
@@ -865,8 +1107,10 @@ function HomeContent() {
           `動画プロンプトを生成しました (${scenes.length}シーン / ${getVideoPromptStyleShortLabel(style)} / モデル: ${model})`,
           4500
         );
-      } catch (err: any) {
-        if (err?.name === "AbortError" || abortController.signal.aborted) {
+      } catch (err: unknown) {
+        flushPendingContent();
+        const isAbort = (err instanceof Error && err.name === "AbortError") || abortController.signal.aborted;
+        if (isAbort) {
           showNotice(
             "info",
             completedScenes > 0
@@ -878,11 +1122,14 @@ function HomeContent() {
           console.error("[VideoPrompt] Error:", err);
           showNotice(
             "error",
-            `動画プロンプト生成エラー: ${err?.message || "不明なエラー"}`,
+            `動画プロンプト生成エラー: ${getErrorMessage(err) || "不明なエラー"}`,
             6000
           );
         }
       } finally {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+        }
         isGeneratingVideoPromptRef.current = false;
         videoPromptAbortRef.current = null;
         setVideoPromptState(null);
@@ -899,54 +1146,70 @@ function HomeContent() {
     setReplaceTrigger((p) => p + 1);
   }, []);
 
-  // --- メインプロセスからのメニューイベント監視 ---
+  // --- メインプロセスからのメニュー・外部ファイルイベント監視 ---
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const { electronAPI } = (window as any);
+    const electronAPI = window.electronAPI;
     if (!electronAPI || !electronAPI.on) return;
 
-    const setupListener = (channel: string, handler: (...args: any[]) => void) => {
-      if (electronAPI.on) {
-        return electronAPI.on(channel, handler);
-      }
-      return () => { };
-    };
+    const unsubNew = electronAPI.on("menu:new-file", handleAddTab);
+    const unsubOpen = electronAPI.on("menu:open-file", handleOpenFile);
+    const unsubSave = electronAPI.on("menu:save-file", () => { void handleSave(); });
+    const unsubSaveAs = electronAPI.on("menu:save-as-file", () => { void handleSaveAs(); });
+    const unsubExportPdf = electronAPI.on("menu:export-pdf", handleExportPdf);
+    const unsubSearch = electronAPI.on("menu:search", handleSearch);
+    const unsubReplace = electronAPI.on("menu:replace", handleReplace);
 
-    const unsubNew = setupListener('menu:new-file', handleAddTab);
-    const unsubOpen = setupListener('menu:open-file', handleOpenFile);
-    const unsubSave = setupListener('menu:save-file', () => handleSave());
-    const unsubSaveAs = setupListener('menu:save-as-file', () => handleSaveAs());
-    const unsubExportPdf = setupListener('menu:export-pdf', handleExportPdf);
-    const unsubSearch = setupListener('menu:search', handleSearch);
-    const unsubReplace = setupListener('menu:replace', handleReplace);
+    const handleOpenExternal = (rawData: unknown) => {
+      const data = rawData as ExternalOpenFileData;
+      if (!data || !data.filePath) return;
 
-    const handleOpenExternal = (data: { fileName: string, content: string, filePath: string }) => {
-      const currentTabs = tabsRef.current;
-      const existing = currentTabs.find(t => t.filePath === data.filePath);
+      let targetTabId: string | null = null;
+      let keptModifiedTitle: string | null = null;
 
-      if (existing) {
-        setActiveTabId(existing.id);
-        return;
-      }
+      setTabs((prev) => {
+        const existing = prev.find((t) => t.filePath === data.filePath);
+        if (existing) {
+          targetTabId = existing.id;
+          if (!existing.isModified) {
+            return prev.map((t) =>
+              t.id === existing.id
+                ? {
+                    ...t,
+                    title: data.fileName,
+                    content: data.content,
+                    language: getLanguageFromPath(data.filePath),
+                    needsDiskReload: false,
+                  }
+                : t
+            );
+          }
+          keptModifiedTitle = existing.title;
+          return prev;
+        }
 
-      const newId = generateId();
-      const newTab: TabData = {
-        id: newId,
-        title: data.fileName,
-        content: data.content,
-        language: getLanguageFromPath(data.filePath),
-        filePath: data.filePath,
-        isModified: false,
-      };
-
-      setTabs(prev => {
-        if (prev.some(t => t.filePath === data.filePath)) return prev;
+        const newId = generateId();
+        targetTabId = newId;
+        const newTab: PersistedTabData = {
+          id: newId,
+          title: data.fileName,
+          content: data.content,
+          language: getLanguageFromPath(data.filePath),
+          filePath: data.filePath,
+          isModified: false,
+        };
         return [...prev, newTab];
       });
-      setActiveTabId(newId);
+
+      if (targetTabId) {
+        setActiveTabId(targetTabId);
+      }
+      if (keptModifiedTitle) {
+        showNotice("info", `すでに開いているタブへ移動しました（未保存の変更を保持）: ${keptModifiedTitle}`, 3500);
+      }
     };
 
-    const unsubExternal = setupListener('open-external-file', handleOpenExternal);
+    const unsubExternal = electronAPI.on("open-external-file", handleOpenExternal);
 
     if (electronAPI.uiReady) electronAPI.uiReady();
 
@@ -960,13 +1223,13 @@ function HomeContent() {
       unsubReplace();
       unsubExternal();
     };
-  }, [handleAddTab, handleOpenFile, handleSave, handleSaveAs, handleExportPdf, handleSearch, handleReplace]);
+  }, [handleAddTab, handleOpenFile, handleSave, handleSaveAs, handleExportPdf, handleSearch, handleReplace, showNotice]);
 
   // --- ウィンドウタイトルの動的更新 ---
   useEffect(() => {
-    const activeTab = tabs.find((t) => t.id === activeTabId);
-    if (activeTab) {
-      document.title = `${activeTab.title} - AHME`;
+    const current = tabs.find((t) => t.id === activeTabId);
+    if (current) {
+      document.title = `${current.title} - AHME`;
     } else {
       document.title = "AHME";
     }
@@ -1006,15 +1269,14 @@ function HomeContent() {
     setClosingTabId(null);
   }, []);
 
-  // ★ 追加：マウントされるまでは何も描画しない（ハイドレーションエラー防止）
   if (!isMounted) return null;
 
   return (
     <div className="flex flex-col h-screen bg-ahme-bg text-white">
       <Header
         onOpenFile={handleOpenFile}
-        onSave={() => handleSave()}
-        onSaveAs={() => handleSaveAs()}
+        onSave={() => { void handleSave(); }}
+        onSaveAs={() => { void handleSaveAs(); }}
         onExportPdf={handleExportPdf}
         onSearch={handleSearch}
         onReplace={handleReplace}
@@ -1024,9 +1286,9 @@ function HomeContent() {
         isGeneratingVideoPrompt={videoPromptState !== null}
         onSettings={() => setSettingsOpen(true)}
         fontSize={settings.fontSize}
-        onFontSizeChange={(size) => setSettings(prev => ({ ...prev, fontSize: size }))}
+        onFontSizeChange={(size) => setSettings((prev) => ({ ...prev, fontSize: size }))}
         aiEnabled={aiEnabled}
-        onToggleAi={() => setAiEnabled(!aiEnabled)}
+        onToggleAi={handleToggleAi}
       />
 
       <TabBar
@@ -1123,22 +1385,17 @@ function HomeContent() {
         </div>
       )}
 
-      {/* メインコンテンツ: エディタ + AIパネル (2ペイン) */}
+      {/* メインコンテンツ: エディタ + AIパネル (2ペイン・非破壊開閉) */}
       <main className="flex-1 overflow-hidden relative">
         {!panelsMounted ? null : (
           <PanelGroup
             groupRef={panelGroupRef}
-            // ★ TSエラーを回避し、下の「65」と「35」を強制的に読み込ませる
-            defaultLayout={undefined}
-            // ★ ライブラリの正しい指定に戻す
+            defaultLayout={initialPanelLayout}
             orientation="horizontal"
             id="main-layout"
             onLayoutChanged={handlePanelLayoutChanged}
-            // ★ AIのON/OFF時に骨組みごと再構築する
-            key={aiEnabled ? "ai-on" : "ai-off"}
           >
-            {/* ★ ライブラリが計算不能にならないよう、サイズを「文字列」に戻す */}
-            <Panel defaultSize="65" minSize="20" id="editor-panel">
+            <Panel defaultSize="65%" minSize="20%" id="editor-panel">
               <div className="relative w-full h-full min-w-0 overflow-hidden">
                 <div className="absolute inset-0">
                   {activeTab && (
@@ -1153,42 +1410,57 @@ function HomeContent() {
                       showReplace={replaceTrigger}
                       initialScrollTop={scrollPositions[activeTab.id] ?? 0}
                       onScrollSave={(scrollTop) => {
-                        setScrollPositions(prev => ({ ...prev, [activeTab.id]: scrollTop }));
+                        setScrollPositions((prev) => ({ ...prev, [activeTab.id]: scrollTop }));
                       }}
                       streamedContent={
                         translationState?.targetTabId === activeTab.id ||
-                        videoPromptState?.targetTabId === activeTab.id
+                        videoPromptState?.targetTabId === activeTab.id ||
+                        (!activeTab.isModified && activeTab.filePath)
                           ? activeTab.content
                           : undefined
                       }
+                      autoScrollStream={
+                        translationState?.targetTabId === activeTab.id ||
+                        videoPromptState?.targetTabId === activeTab.id
+                      }
+                      selectedAiModel={selectedAiModel}
                     />
                   )}
                 </div>
               </div>
             </Panel>
 
-            {aiEnabled && (
-              <>
-                <PanelResizeHandle
-                  id="main-resizer"
-                  className="w-1.5 bg-ahme-resizer hover:bg-ahme-resizer-hover transition-colors cursor-col-resize flex items-center justify-center relative z-10"
-                >
-                  <div className="h-8 w-px bg-ahme-resizer-handle" />
-                </PanelResizeHandle>
-                {/* ★ こちらもサイズを「文字列」に戻す */}
-                <Panel defaultSize="35" minSize="15" maxSize="80" id="ai-panel">
-                  <div className="relative w-full h-full min-w-0 overflow-hidden">
-                    <div className="absolute inset-0">
-                      <AiPanel
-                        editorContent={activeTab?.content || ""}
-                        currentFilePath={activeTab?.filePath || null}
-                        onSelectedModelChange={handleSelectedModelChange}
-                      />
-                    </div>
-                  </div>
-                </Panel>
-              </>
-            )}
+            <PanelResizeHandle
+              id="main-resizer"
+              disabled={!aiEnabled}
+              className={
+                aiEnabled
+                  ? "w-1.5 bg-ahme-resizer hover:bg-ahme-resizer-hover transition-colors cursor-col-resize flex items-center justify-center relative z-10"
+                  : "w-0 overflow-hidden pointer-events-none"
+              }
+            >
+              {aiEnabled && <div className="h-8 w-px bg-ahme-resizer-handle" />}
+            </PanelResizeHandle>
+
+            <Panel
+              panelRef={aiPanelRef}
+              defaultSize="35%"
+              minSize="15%"
+              maxSize="80%"
+              collapsible
+              collapsedSize="0%"
+              id="ai-panel"
+            >
+              <div className={`relative w-full h-full min-w-0 overflow-hidden ${aiEnabled ? "" : "hidden"}`}>
+                <div className="absolute inset-0">
+                  <AiPanel
+                    editorContent={activeTab?.content || ""}
+                    currentFilePath={activeTab?.filePath || null}
+                    onSelectedModelChange={handleSelectedModelChange}
+                  />
+                </div>
+              </div>
+            </Panel>
           </PanelGroup>
         )}
       </main>
