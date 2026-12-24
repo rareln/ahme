@@ -3,15 +3,23 @@ process.env['ELECTRON_DISABLE_SECURITY_WARNINGS'] = 'true';
 const { app, BrowserWindow, ipcMain, dialog, Menu, shell, screen } = require('electron');
 const path = require('path');
 const os = require('os');
+const net = require('net');
 const http = require('http');
 const { fileURLToPath } = require('url');
 const { spawn } = require('child_process');
 const fs = require('fs').promises;
 const fsSync = require('fs');
 
+process.stdout?.on('error', () => {});
+process.stderr?.on('error', () => {});
+
 const SERVER_PORT = Number(process.env.AHME_PORT || 3002);
 const SERVER_HOST = 'localhost';
 const SERVER_URL = `http://${SERVER_HOST}:${SERVER_PORT}`;
+
+const UID = typeof process.getuid === 'function' ? process.getuid() : 'user';
+const IPC_SOCKET_PATH = path.join(process.env.XDG_RUNTIME_DIR || os.tmpdir(), `ahme-ipc-${UID}.sock`);
+const NEXT_LOG_FILE = path.join(app.getPath('userData'), 'next-server.log');
 
 const STATE_FILE = path.join(app.getPath('userData'), 'window-state.json');
 const CHAT_HISTORY_FILE = path.join(app.getPath('userData'), 'chat_history.json');
@@ -20,6 +28,8 @@ let mainWindow = null;
 let isRendererReady = false;
 let pendingOpenFiles = [];
 let nextServerProcess = null;
+let nextServerPromise = null;
+let ipcServer = null;
 let isShuttingDown = false;
 
 // --- ファイル単位のアトミック直列書き込みユーティリティ ---
@@ -116,13 +126,13 @@ function extractFilePaths(argv, cwd, envFile, additionalData) {
 }
 
 // --- Next.js ローカルサーバーの疎通確認・起動・停止 ---
-function checkServerReady(timeoutMs = 1000) {
+function checkServerReady(timeoutMs = 1500) {
     return new Promise((resolve) => {
         const req = http.get(
             {
                 hostname: '127.0.0.1',
                 port: SERVER_PORT,
-                path: '/',
+                path: '/monaco/vs/loader.js',
                 timeout: timeoutMs,
             },
             (res) => {
@@ -142,7 +152,7 @@ async function waitForServer(maxWaitMs = 20000, intervalMs = 120) {
     const start = Date.now();
     while (Date.now() - start < maxWaitMs) {
         if (isShuttingDown) return false;
-        if (await checkServerReady(500)) {
+        if (await checkServerReady(800)) {
             return true;
         }
         await new Promise((r) => setTimeout(r, intervalMs));
@@ -170,40 +180,142 @@ function stopNextServer() {
     }, 2000).unref();
 }
 
+function openNextLogFd() {
+    try {
+        fsSync.mkdirSync(path.dirname(NEXT_LOG_FILE), { recursive: true });
+        if (fsSync.existsSync(NEXT_LOG_FILE)) {
+            const st = fsSync.statSync(NEXT_LOG_FILE);
+            if (st.size > 1024 * 1024) {
+                fsSync.renameSync(NEXT_LOG_FILE, `${NEXT_LOG_FILE}.old`);
+            }
+        }
+        return fsSync.openSync(NEXT_LOG_FILE, 'a');
+    } catch {
+        return null;
+    }
+}
+
 async function ensureNextServerRunning() {
-    if (await checkServerReady(400)) {
-        return true;
+    if (nextServerPromise) {
+        return await nextServerPromise;
     }
 
-    const nextBin = path.join(__dirname, 'node_modules', 'next', 'dist', 'bin', 'next');
-    if (!fsSync.existsSync(nextBin)) {
-        console.error('[AHME] Next.js binary not found:', nextBin);
-        return false;
+    nextServerPromise = (async () => {
+        if (await checkServerReady(400)) {
+            return true;
+        }
+
+        const runnerScript = path.join(__dirname, 'scripts', 'next-server-runner.js');
+        if (!fsSync.existsSync(runnerScript)) {
+            console.error('[AHME] Next.js runner script not found:', runnerScript);
+            return false;
+        }
+
+        const env = { ...process.env };
+        delete env.ELECTRON_RUN_AS_NODE;
+
+        // ログファイルへ直接リダイレクト（パイプを使わないため親クラッシュ時の EPIPE ハングを根絶）
+        // さらに親 PID 監視により異常終了時も Next.js サーバーが自動停止する
+        const logFd = openNextLogFd();
+        const nodeExec = process.env.AHME_NODE_BIN || 'node';
+        try {
+            nextServerProcess = spawn(
+                nodeExec,
+                [runnerScript, String(process.pid), String(SERVER_PORT)],
+                {
+                    cwd: __dirname,
+                    env,
+                    stdio: logFd !== null ? ['ignore', logFd, logFd] : 'ignore',
+                }
+            );
+        } finally {
+            if (logFd !== null) {
+                try { fsSync.closeSync(logFd); } catch { /* ignore */ }
+            }
+        }
+
+        nextServerProcess.on('exit', (code, signal) => {
+            console.log(`[AHME] next-server runner exited (code=${code}, signal=${signal})`);
+            nextServerProcess = null;
+            nextServerPromise = null;
+        });
+
+        const ready = await waitForServer(25000, 100);
+        if (!ready) {
+            nextServerPromise = null;
+        }
+        return ready;
+    })();
+
+    return await nextServerPromise;
+}
+
+// --- 軽量 UNIX ドメインソケット IPC サーバー（2つ目の Electron を起動せずファイルを受信） ---
+function stopIpcServer() {
+    if (ipcServer) {
+        try { ipcServer.close(); } catch { /* ignore */ }
+        ipcServer = null;
+    }
+    try {
+        if (fsSync.existsSync(IPC_SOCKET_PATH)) {
+            fsSync.unlinkSync(IPC_SOCKET_PATH);
+        }
+    } catch {
+        // ignore
+    }
+}
+
+function startIpcServer() {
+    try {
+        if (fsSync.existsSync(IPC_SOCKET_PATH)) {
+            fsSync.unlinkSync(IPC_SOCKET_PATH);
+        }
+    } catch {
+        // ignore
     }
 
-    const env = { ...process.env };
-    delete env.ELECTRON_RUN_AS_NODE;
+    const server = net.createServer((socket) => {
+        let buf = '';
+        socket.on('data', async (chunk) => {
+            buf += chunk.toString('utf8');
+            const nlIndex = buf.indexOf('\n');
+            if (nlIndex === -1) return;
+            const line = buf.slice(0, nlIndex).trim();
+            buf = buf.slice(nlIndex + 1);
 
-    // 同じ Node ランタイム（fnm 等）で next start を直接起動
-    const nodeExec = process.env.AHME_NODE_BIN || 'node';
-    nextServerProcess = spawn(nodeExec, [nextBin, 'start', '-p', String(SERVER_PORT)], {
-        cwd: __dirname,
-        env,
-        stdio: ['ignore', 'pipe', 'pipe'],
+            try {
+                const msg = JSON.parse(line);
+                if (msg && msg.action === 'open') {
+                    focusMainWindow();
+                    const files = extractFilePaths([], msg.cwd, null, {
+                        files: Array.isArray(msg.files) ? msg.files : [],
+                        cwd: msg.cwd,
+                    });
+                    if (files.length > 0) {
+                        await enqueueOrSendFiles(files);
+                    }
+                }
+                socket.end('{"ok":true}\n');
+            } catch {
+                socket.end('{"ok":false}\n');
+            }
+        });
+        socket.on('error', () => {});
     });
 
-    nextServerProcess.stdout?.on('data', (chunk) => {
-        process.stdout.write(`[next] ${chunk}`);
-    });
-    nextServerProcess.stderr?.on('data', (chunk) => {
-        process.stderr.write(`[next] ${chunk}`);
-    });
-    nextServerProcess.on('exit', (code, signal) => {
-        console.log(`[AHME] next-server exited (code=${code}, signal=${signal})`);
-        nextServerProcess = null;
+    server.on('error', (err) => {
+        console.error('[AHME] IPC socket server error:', err);
     });
 
-    return await waitForServer(25000, 100);
+    server.listen(IPC_SOCKET_PATH, () => {
+        try {
+            fsSync.chmodSync(IPC_SOCKET_PATH, 0o600);
+        } catch {
+            // ignore
+        }
+    });
+
+    ipcServer = server;
 }
 
 // --- ウィンドウ状態の復元・デバウンス保存 ---
@@ -1619,6 +1731,11 @@ if (!gotTheLock) {
     // 既存インスタンスへファイル情報を渡した直後に正常終了（exit code 0）
     app.exit(0);
 } else {
+    // Chromium が LevelDB/GPUCache 等の FD を開く前（app.whenReady より前）に
+    // UNIX ソケット IPC と監視付き Next.js サーバーの起動を先行開始する
+    startIpcServer();
+    void ensureNextServerRunning();
+
     app.on('second-instance', async (_event, commandLine, workingDirectory, receivedData) => {
         focusMainWindow();
         const files = extractFilePaths(commandLine, workingDirectory, null, receivedData);
@@ -1645,6 +1762,7 @@ if (!gotTheLock) {
 
     app.on('will-quit', () => {
         isShuttingDown = true;
+        stopIpcServer();
         stopNextServer();
     });
 
@@ -1656,6 +1774,7 @@ if (!gotTheLock) {
 
     const handleSignal = () => {
         isShuttingDown = true;
+        stopIpcServer();
         stopNextServer();
         app.quit();
     };

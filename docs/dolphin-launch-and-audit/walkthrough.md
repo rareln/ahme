@@ -80,6 +80,19 @@
 
 ---
 
+### 追補：OS再起動後の `Loading...` フリーズ ＆ Electron `SIGTRAP` クラッシュの根絶
+
+OS再起動後の実機検証で判明した以下の2つの連鎖障害を特定し、抜本対策を実装しました：
+
+1. **原因①：Electron 40 `ProcessSingleton` の `SIGTRAP` クラッシュ**
+   - Dolphin から2回目のファイルオープン時に2つ目の Electron プロセスを起動すると、Linux / KDE Wayland 環境で既存 Electron のバックグラウンドスレッドが `SIGTRAP`（Signal 5）でクラッシュする既知の不安定性が発生していました（`coredumpctl` で再現履歴を確認）。
+   - **対策**: [scripts/open-via-ipc.js](file:///mnt/SSD4TB/projects/ahme/scripts/open-via-ipc.js) および [main.js](file:///mnt/SSD4TB/projects/ahme/main.js) の UNIX ドメインソケット IPC（`$XDG_RUNTIME_DIR/ahme-ipc-<uid>.sock`, mode `0600`）を導入。[start-ahme.sh](file:///mnt/SSD4TB/projects/ahme/start-ahme.sh) が既起動 AHME へ約 20ms でファイルパスを直接転送し、**2つ目の Electron プロセスを一切起動しない構成**へ刷新しました。
+2. **原因②：Electron 異常終了時の `next-server` `EPIPE` ハング（CPU 80%張り付き → Monaco `Loading...` 固まり）**
+   - Electron から `stdio: ['ignore', 'pipe', 'pipe']` で `next-server` を起動していたため、Electron が異常終了すると `next-server` が壊れたパイプと Chromium の `Local Storage/leveldb/LOCK` FD を抱えたまま残留し、API ログ出力時の `EPIPE` でハングして `/monaco/vs/loader.js` を返せなくなっていました。
+   - **対策**: [scripts/next-server-runner.js](file:///mnt/SSD4TB/projects/ahme/scripts/next-server-runner.js) を新設し、`app.whenReady()` より前（Chromium のキャッシュ・LevelDB を開く前）にログファイル直書き（非パイプ）で起動。親 Electron PID を 1 秒間隔で監視し、**`SIGKILL` / `SIGTRAP` 等の異常終了時でも 1〜2 秒以内に `next-server` が自動停止する** ことを実機テストで確認済みです。
+
+---
+
 ## ご利用開始にあたって（重要）
 
 修正前から起動している **旧 AHME プロセス（および旧 `concurrently` 配下の `next-server`）がバックグラウンドで動いている状態** です。以下の手順で一度クリーン再起動していただくと、今回の全修正が有効になります：

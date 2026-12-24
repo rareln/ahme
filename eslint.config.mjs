@@ -5,9 +5,9 @@ import nextTs from "eslint-config-next/typescript";
 const eslintConfig = defineConfig([
   ...nextVitals,
   ...nextTs,
-  // Electron CommonJS スクリプトでは require() を許可
+  // Electron / Node CommonJS スクリプトでは require() を許可
   {
-    files: ["main.js", "preload.js"],
+    files: ["main.js", "preload.js", "scripts/**/*.js"],
     rules: {
       "@typescript-eslint/no-require-imports": "off",
     },
