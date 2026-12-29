@@ -1,8 +1,7 @@
 import { NextResponse } from "next/server";
+import { getOllamaUrl } from "@/lib/runtimeEnv";
 
 export const runtime = "nodejs";
-
-const OLLAMA_URL = process.env.OLLAMA_API_URL || "http://localhost:11434";
 
 interface OllamaTagModel {
     name?: string;
@@ -13,8 +12,9 @@ export async function GET() {
     const timeoutId = setTimeout(() => controller.abort(), 10000);
 
     try {
-        console.log(`[Models API] Fetching from: ${OLLAMA_URL}/api/tags`);
-        const response = await fetch(`${OLLAMA_URL}/api/tags`, {
+        const ollamaUrl = getOllamaUrl();
+        console.log(`[Models API] Fetching from: ${ollamaUrl}/api/tags`);
+        const response = await fetch(`${ollamaUrl}/api/tags`, {
             method: "GET",
             headers: { "Accept": "application/json" },
             signal: controller.signal,

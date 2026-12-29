@@ -1,11 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getOllamaUrl } from "@/lib/runtimeEnv";
 
 export const runtime = "nodejs";
-
-const OLLAMA_URL =
-    process.env.OLLAMA_API_URL ||
-    process.env.NEXT_PUBLIC_OLLAMA_HOST ||
-    "http://localhost:11434";
 
 function getErrorMessage(error: unknown): string {
     if (error instanceof Error) return error.message;
@@ -33,7 +29,8 @@ export async function POST(request: NextRequest) {
             return NextResponse.json({ error: "モデル名が必要です" }, { status: 400 });
         }
 
-        const response = await fetch(`${OLLAMA_URL}/api/pull`, {
+        const ollamaUrl = getOllamaUrl();
+        const response = await fetch(`${ollamaUrl}/api/pull`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ name: name.trim(), stream: true }),

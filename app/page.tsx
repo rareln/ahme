@@ -5,7 +5,11 @@ import Header from "@/components/Header";
 import TabBar, { TabData } from "@/components/TabBar";
 import MemoEditor from "@/components/Editor";
 import StatusBar from "@/components/StatusBar";
-import SettingsDialog, { AppSettings, DEFAULT_SETTINGS } from "@/components/SettingsDialog";
+import SettingsDialog, {
+  AppSettings,
+  DEFAULT_SETTINGS,
+  type SettingsTab,
+} from "@/components/SettingsDialog";
 import SaveConfirmDialog from "@/components/SaveConfirmDialog";
 import { DownloadProgressWidget } from "@/components/AiAssistantDialog";
 import {
@@ -340,6 +344,8 @@ function HomeContent() {
   const [cursorLine, setCursorLine] = useState(1);
   const [cursorColumn, setCursorColumn] = useState(1);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("editor");
+  const [settingsAutoCheckUpdate, setSettingsAutoCheckUpdate] = useState(false);
   const [searchTrigger, setSearchTrigger] = useState(0);
   const [replaceTrigger, setReplaceTrigger] = useState(0);
   const [closingTabId, setClosingTabId] = useState<string | null>(null);
@@ -1159,6 +1165,16 @@ function HomeContent() {
     const unsubExportPdf = electronAPI.on("menu:export-pdf", handleExportPdf);
     const unsubSearch = electronAPI.on("menu:search", handleSearch);
     const unsubReplace = electronAPI.on("menu:replace", handleReplace);
+    const unsubOpenSettings = electronAPI.on("menu:open-settings", () => {
+      setSettingsInitialTab("editor");
+      setSettingsAutoCheckUpdate(false);
+      setSettingsOpen(true);
+    });
+    const unsubCheckUpdates = electronAPI.on("menu:check-updates", () => {
+      setSettingsInitialTab("update");
+      setSettingsAutoCheckUpdate(true);
+      setSettingsOpen(true);
+    });
 
     const handleOpenExternal = (rawData: unknown) => {
       const data = rawData as ExternalOpenFileData;
@@ -1221,6 +1237,8 @@ function HomeContent() {
       unsubExportPdf();
       unsubSearch();
       unsubReplace();
+      unsubOpenSettings();
+      unsubCheckUpdates();
       unsubExternal();
     };
   }, [handleAddTab, handleOpenFile, handleSave, handleSaveAs, handleExportPdf, handleSearch, handleReplace, showNotice]);
@@ -1284,7 +1302,11 @@ function HomeContent() {
         isTranslating={translationState !== null}
         onGenerateVideoPrompt={handleGenerateVideoPrompt}
         isGeneratingVideoPrompt={videoPromptState !== null}
-        onSettings={() => setSettingsOpen(true)}
+        onSettings={() => {
+          setSettingsInitialTab("editor");
+          setSettingsAutoCheckUpdate(false);
+          setSettingsOpen(true);
+        }}
         fontSize={settings.fontSize}
         onFontSizeChange={(size) => setSettings((prev) => ({ ...prev, fontSize: size }))}
         aiEnabled={aiEnabled}
@@ -1473,9 +1495,15 @@ function HomeContent() {
 
       <SettingsDialog
         isOpen={settingsOpen}
+        initialTab={settingsInitialTab}
+        autoCheckUpdate={settingsAutoCheckUpdate}
         settings={settings}
-        onClose={() => setSettingsOpen(false)}
+        onClose={() => {
+          setSettingsOpen(false);
+          setSettingsAutoCheckUpdate(false);
+        }}
         onSave={setSettings}
+        onNotify={showNotice}
       />
 
       <SaveConfirmDialog

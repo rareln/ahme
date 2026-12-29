@@ -1,6 +1,6 @@
 {
   "name": "ahme",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "raregroove <raregroovewjaz@gmail.com>", 
   "description": "",
   "main": "main.js",
@@ -10,11 +10,92 @@
     "dev": "next dev -p 3002",
     "prebuild": "npm run prepare-monaco",
     "build": "next build",
+    "build:standalone": "npm run build && node scripts/prepare-standalone.js",
     "start": "next start -p 3002",
     "lint": "eslint",
     "electron": "electron . --no-sandbox",
     "dev:all": "concurrently --kill-others \"npm run dev\" \"wait-on http://localhost:3002 && npm run electron\"",
-    "start:all": "electron . --no-sandbox"
+    "start:all": "electron . --no-sandbox",
+    "dist:mac": "npm run build:standalone && electron-builder --mac dir",
+    "dist:mac:x64": "npm run build:standalone && electron-builder --mac dmg zip --x64",
+    "dist:mac:arm64": "npm run build:standalone && electron-builder --mac dmg zip --arm64",
+    "dist:mac:release": "npm run build:standalone && electron-builder --mac dmg zip --x64 --arm64",
+    "update:mac": "bash scripts/update-mac.sh"
+  },
+  "build": {
+    "appId": "com.rareln.ahme",
+    "productName": "AHME",
+    "asar": true,
+    "asarUnpack": [
+      "scripts/**"
+    ],
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "icon.png",
+      "scripts/next-server-runner.js",
+      "scripts/open-via-ipc.js",
+      "package.json",
+      "!node_modules/**"
+    ],
+    "extraResources": [
+      {
+        "from": "build/standalone",
+        "to": "standalone",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.productivity",
+      "icon": "icon.png",
+      "artifactName": "${productName}-${version}-${arch}.${ext}",
+      "fileAssociations": [
+        {
+          "ext": [
+            "txt",
+            "md",
+            "markdown",
+            "json",
+            "yaml",
+            "yml",
+            "toml",
+            "csv",
+            "html",
+            "css",
+            "js",
+            "ts",
+            "tsx",
+            "py"
+          ],
+          "name": "Text Document",
+          "role": "Editor"
+        }
+      ],
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ]
+    },
+    "dmg": {
+      "title": "AHME ${version}"
+    }
   },
   "dependencies": {
     "@monaco-editor/react": "^4.7.0",

@@ -10,7 +10,10 @@ const ALLOWED_RECEIVE_CHANNELS = new Set([
     'menu:redo',
     'menu:search',
     'menu:replace',
+    'menu:open-settings',
+    'menu:check-updates',
     'open-external-file',
+    'updater:status',
 ]);
 
 // channel -> Map<originalCallback, wrappedListener>
@@ -29,6 +32,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
     loadChatHistory: () => ipcRenderer.invoke('chat:loadHistory'),
     saveChatHistory: (history) => ipcRenderer.invoke('chat:saveHistory', history),
     exportPdf: (data) => ipcRenderer.invoke('export-pdf', data),
+    getEnvSettings: () => ipcRenderer.invoke('env:getSettings'),
+    saveEnvSettings: (payload) => ipcRenderer.invoke('env:saveSettings', payload),
+    getUpdaterInfo: () => ipcRenderer.invoke('updater:getInfo'),
+    setUpdaterRepoPath: (repoPath) => ipcRenderer.invoke('updater:setRepoPath', repoPath),
+    browseUpdaterRepoPath: () => ipcRenderer.invoke('updater:browseRepoPath'),
+    checkGithubUpdate: () => ipcRenderer.invoke('updater:checkGithub'),
+    installGithubUpdate: (payload) => ipcRenderer.invoke('updater:installFromGithub', payload),
+    runLocalMacUpdate: (payload) => ipcRenderer.invoke('updater:runLocalBuild', payload),
     on: (channel, callback) => {
         if (!ALLOWED_RECEIVE_CHANNELS.has(channel) || typeof callback !== 'function') {
             return () => {};

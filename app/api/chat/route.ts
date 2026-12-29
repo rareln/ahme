@@ -1,10 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getOllamaUrl, getRuntimeEnv } from "@/lib/runtimeEnv";
 
 export const runtime = "nodejs";
-
-const OLLAMA_URL = process.env.OLLAMA_API_URL || "http://localhost:11434";
-const OPEN_WEBUI_URL = process.env.OPEN_WEBUI_URL;
-const API_KEY = process.env.OPEN_WEBUI_API_KEY;
 
 interface IncomingMessage {
     role: string;
@@ -68,15 +65,18 @@ export async function POST(req: NextRequest) {
 
         log(`[Chat API] Model: ${model}, Stream: ${stream}, Think: ${think}, Messages: ${messages.length}, Images: ${Array.isArray(images) ? images.length : 0}`);
 
-        const useOpenWebUI = Boolean(OPEN_WEBUI_URL && API_KEY);
-        let targetUrl = `${OLLAMA_URL}/api/chat`;
+        const ollamaUrl = getOllamaUrl();
+        const openWebUiUrl = getRuntimeEnv("OPEN_WEBUI_URL");
+        const apiKey = getRuntimeEnv("OPEN_WEBUI_API_KEY");
+        const useOpenWebUI = Boolean(openWebUiUrl && apiKey);
+        let targetUrl = `${ollamaUrl}/api/chat`;
         const headers: Record<string, string> = {
             "Content-Type": "application/json",
         };
 
         if (useOpenWebUI) {
-            targetUrl = `${OPEN_WEBUI_URL}/chat/completions`;
-            headers["Authorization"] = `Bearer ${API_KEY}`;
+            targetUrl = `${openWebUiUrl}/chat/completions`;
+            headers["Authorization"] = `Bearer ${apiKey}`;
         }
 
         const ollamaMessages: IncomingMessage[] = messages.map((m: IncomingMessage) => ({

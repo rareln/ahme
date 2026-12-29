@@ -5,6 +5,8 @@ const path = require('path');
 const os = require('os');
 const net = require('net');
 const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
 const { fileURLToPath } = require('url');
 const { spawn } = require('child_process');
 const fs = require('fs').promises;
@@ -13,6 +15,7 @@ const fsSync = require('fs');
 process.stdout?.on('error', () => {});
 process.stderr?.on('error', () => {});
 
+const GITHUB_REPO = 'rareln/ahme';
 const SERVER_PORT = Number(process.env.AHME_PORT || 3002);
 const SERVER_HOST = 'localhost';
 const SERVER_URL = `http://${SERVER_HOST}:${SERVER_PORT}`;
@@ -23,6 +26,8 @@ const NEXT_LOG_FILE = path.join(app.getPath('userData'), 'next-server.log');
 
 const STATE_FILE = path.join(app.getPath('userData'), 'window-state.json');
 const CHAT_HISTORY_FILE = path.join(app.getPath('userData'), 'chat_history.json');
+const USER_ENV_FILE = path.join(app.getPath('userData'), '.env');
+const UPDATER_CONFIG_FILE = path.join(app.getPath('userData'), 'updater-config.json');
 
 let mainWindow = null;
 let isRendererReady = false;
@@ -31,6 +36,153 @@ let nextServerProcess = null;
 let nextServerPromise = null;
 let ipcServer = null;
 let isShuttingDown = false;
+let isUpdateInProgress = false;
+
+// --- ビルドメタデータ・環境変数ファイル管理 ---
+function getStandaloneDir() {
+    if (app.isPackaged) {
+        return path.join(process.resourcesPath, 'standalone');
+    }
+    return null;
+}
+
+function readBuildMeta() {
+    const candidates = [
+        app.isPackaged ? path.join(process.resourcesPath, 'standalone', 'build-meta.json') : null,
+        path.join(__dirname, 'build', 'standalone', 'build-meta.json'),
+    ].filter(Boolean);
+
+    for (const candidate of candidates) {
+        try {
+            if (fsSync.existsSync(candidate)) {
+                return JSON.parse(fsSync.readFileSync(candidate, 'utf8'));
+            }
+        } catch {
+            // ignore
+        }
+    }
+    return null;
+}
+
+function parseDotEnv(content) {
+    const result = {};
+    const lines = String(content || '').replace(/\r\n/g, '\n').split('\n');
+    for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const eqIndex = line.indexOf('=');
+        if (eqIndex <= 0) continue;
+        const key = line.slice(0, eqIndex).trim();
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+        let val = line.slice(eqIndex + 1).trim();
+        if (
+            (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+            (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+        ) {
+            val = val.slice(1, -1);
+        }
+        result[key] = val;
+    }
+    return result;
+}
+
+function formatEnvValue(val) {
+    const str = String(val ?? '').replace(/\r?\n/g, '');
+    if (/[\s#"'$]/.test(str)) {
+        return `"${str.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+    }
+    return str;
+}
+
+function serializeDotEnv(entries) {
+    const header = [
+        '# AHME ユーザー環境設定ファイル',
+        '# 設定ダイアログまたはこのファイルの編集により AI / API 接続設定を変更できます。',
+        '',
+    ];
+    const lines = Object.entries(entries)
+        .filter(([k]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k))
+        .map(([k, v]) => `${k}=${formatEnvValue(v)}`);
+    return `${header.join('\n')}${lines.join('\n')}\n`;
+}
+
+function readUpdaterConfigSync() {
+    try {
+        if (fsSync.existsSync(UPDATER_CONFIG_FILE)) {
+            return JSON.parse(fsSync.readFileSync(UPDATER_CONFIG_FILE, 'utf8'));
+        }
+    } catch {
+        // ignore
+    }
+    return {};
+}
+
+function resolveKnownRepoPath() {
+    const cfg = readUpdaterConfigSync();
+    if (cfg && typeof cfg.repoPath === 'string' && cfg.repoPath.trim()) {
+        return cfg.repoPath.trim();
+    }
+    const meta = readBuildMeta();
+    if (meta && typeof meta.repoPath === 'string' && meta.repoPath.trim()) {
+        return meta.repoPath.trim();
+    }
+    if (!app.isPackaged) {
+        return __dirname;
+    }
+    return null;
+}
+
+function ensureUserEnvFileSync() {
+    try {
+        fsSync.mkdirSync(path.dirname(USER_ENV_FILE), { recursive: true });
+        if (!fsSync.existsSync(USER_ENV_FILE)) {
+            const candidateDirs = [];
+            if (!app.isPackaged) candidateDirs.push(__dirname);
+            const knownRepo = resolveKnownRepoPath();
+            if (knownRepo) candidateDirs.push(knownRepo);
+
+            let migrated = false;
+            for (const dir of candidateDirs) {
+                const legacyEnv = path.join(dir, '.env.local');
+                if (fsSync.existsSync(legacyEnv)) {
+                    const parsed = parseDotEnv(fsSync.readFileSync(legacyEnv, 'utf8'));
+                    fsSync.writeFileSync(USER_ENV_FILE, serializeDotEnv(parsed), { encoding: 'utf8', mode: 0o600 });
+                    migrated = true;
+                    break;
+                }
+            }
+            if (!migrated) {
+                fsSync.writeFileSync(
+                    USER_ENV_FILE,
+                    serializeDotEnv({
+                        OLLAMA_API_URL: 'http://localhost:11434',
+                        TAVILY_API_KEY: '',
+                    }),
+                    { encoding: 'utf8', mode: 0o600 }
+                );
+            }
+        }
+        try {
+            fsSync.chmodSync(USER_ENV_FILE, 0o600);
+        } catch {
+            // ignore
+        }
+    } catch (err) {
+        console.error('[AHME] Failed to initialize user .env file:', err);
+    }
+}
+
+function loadUserEnvSync() {
+    ensureUserEnvFileSync();
+    try {
+        if (fsSync.existsSync(USER_ENV_FILE)) {
+            return parseDotEnv(fsSync.readFileSync(USER_ENV_FILE, 'utf8'));
+        }
+    } catch (err) {
+        console.error('[AHME] Failed to read user .env file:', err);
+    }
+    return {};
+}
 
 // --- ファイル単位のアトミック直列書き込みユーティリティ ---
 const fileWriteQueues = new Map();
@@ -205,25 +357,52 @@ async function ensureNextServerRunning() {
             return true;
         }
 
-        const runnerScript = path.join(__dirname, 'scripts', 'next-server-runner.js');
+        const unpackedRunner = app.isPackaged
+            ? path.join(process.resourcesPath, 'app.asar.unpacked', 'scripts', 'next-server-runner.js')
+            : null;
+        const runnerScript =
+            unpackedRunner && fsSync.existsSync(unpackedRunner)
+                ? unpackedRunner
+                : path.join(__dirname, 'scripts', 'next-server-runner.js');
+
         if (!fsSync.existsSync(runnerScript)) {
             console.error('[AHME] Next.js runner script not found:', runnerScript);
             return false;
         }
 
-        const env = { ...process.env };
-        delete env.ELECTRON_RUN_AS_NODE;
+        const standaloneDir = getStandaloneDir();
+        const useStandalone = Boolean(
+            standaloneDir && fsSync.existsSync(path.join(standaloneDir, 'server.js'))
+        );
+        const serverBaseDir = useStandalone ? standaloneDir : __dirname;
+        const runnerMode = useStandalone ? 'standalone' : 'next';
+
+        // userData/.env の内容とファイルパスを子プロセスへ引き渡す
+        const userEnv = loadUserEnvSync();
+        const env = {
+            ...process.env,
+            ...userEnv,
+            AHME_ENV_FILE: USER_ENV_FILE,
+        };
+
+        // 外部の node に依存せず Electron 内蔵 Node.js で起動（macOS Dock 起動時の ENOENT を根絶）
+        const explicitNode = process.env.AHME_NODE_BIN;
+        const nodeExec = explicitNode || process.execPath;
+        if (!explicitNode) {
+            env.ELECTRON_RUN_AS_NODE = '1';
+        } else {
+            delete env.ELECTRON_RUN_AS_NODE;
+        }
 
         // ログファイルへ直接リダイレクト（パイプを使わないため親クラッシュ時の EPIPE ハングを根絶）
         // さらに親 PID 監視により異常終了時も Next.js サーバーが自動停止する
         const logFd = openNextLogFd();
-        const nodeExec = process.env.AHME_NODE_BIN || 'node';
         try {
             nextServerProcess = spawn(
                 nodeExec,
-                [runnerScript, String(process.pid), String(SERVER_PORT)],
+                [runnerScript, String(process.pid), String(SERVER_PORT), runnerMode, serverBaseDir],
                 {
-                    cwd: __dirname,
+                    cwd: serverBaseDir,
                     env,
                     stdio: logFd !== null ? ['ignore', logFd, logFd] : 'ignore',
                 }
@@ -233,6 +412,12 @@ async function ensureNextServerRunning() {
                 try { fsSync.closeSync(logFd); } catch { /* ignore */ }
             }
         }
+
+        nextServerProcess.on('error', (err) => {
+            console.error('[AHME] Failed to spawn next-server runner:', err);
+            nextServerProcess = null;
+            nextServerPromise = null;
+        });
 
         nextServerProcess.on('exit', (code, signal) => {
             console.log(`[AHME] next-server runner exited (code=${code}, signal=${signal})`);
@@ -499,9 +684,12 @@ async function createWindow() {
         return { action: 'deny' };
     });
 
-    // 開発者ツールをオプションで開く (Ctrl+Shift+I)
+    // 開発者ツールをオプションで開く (Ctrl+Shift+I / macOS: Cmd+Option+I)
     win.webContents.on('before-input-event', (event, input) => {
-        if (input.control && input.shift && input.key.toLowerCase() === 'i') {
+        const isDevToolsShortcut =
+            (input.control && input.shift && input.key.toLowerCase() === 'i') ||
+            (process.platform === 'darwin' && input.meta && input.alt && input.key.toLowerCase() === 'i');
+        if (isDevToolsShortcut) {
             win.webContents.openDevTools();
             event.preventDefault();
         }
@@ -513,8 +701,31 @@ async function createWindow() {
         }
     };
 
-    // メニューの構築 (日本語化)
+    const isMac = process.platform === 'darwin';
+
+    // メニューの構築 (日本語化 + macOS ネイティブアプリメニュー対応)
     const template = [
+        ...(isMac
+            ? [
+                  {
+                      label: app.name || 'AHME',
+                      submenu: [
+                          { label: 'AHME について', role: 'about' },
+                          { type: 'separator' },
+                          { label: 'アップデートを確認...', click: () => sendMenuEvent('menu:check-updates') },
+                          { label: '設定...', accelerator: 'CmdOrCtrl+,', click: () => sendMenuEvent('menu:open-settings') },
+                          { type: 'separator' },
+                          { label: 'サービス', role: 'services' },
+                          { type: 'separator' },
+                          { label: 'AHME を隠す', role: 'hide' },
+                          { label: 'ほかを隠す', role: 'hideOthers' },
+                          { label: 'すべてを表示', role: 'unhide' },
+                          { type: 'separator' },
+                          { label: 'AHME を終了', role: 'quit' },
+                      ],
+                  },
+              ]
+            : []),
         {
             label: 'ファイル',
             submenu: [
@@ -524,15 +735,22 @@ async function createWindow() {
                 { label: '保存', accelerator: 'CmdOrCtrl+S', click: () => sendMenuEvent('menu:save-file') },
                 { label: '名前を付けて保存', accelerator: 'CmdOrCtrl+Shift+S', click: () => sendMenuEvent('menu:save-as-file') },
                 { label: 'PDFエクスポート', accelerator: 'CmdOrCtrl+Shift+P', click: () => sendMenuEvent('menu:export-pdf') },
+                ...(!isMac
+                    ? [
+                          { type: 'separator' },
+                          { label: '設定...', accelerator: 'CmdOrCtrl+,', click: () => sendMenuEvent('menu:open-settings') },
+                          { label: 'アップデートを確認...', click: () => sendMenuEvent('menu:check-updates') },
+                      ]
+                    : []),
                 { type: 'separator' },
-                { label: '終了', role: 'quit' }
+                isMac ? { label: 'ウィンドウを閉じる', role: 'close' } : { label: '終了', role: 'quit' }
             ]
         },
         {
             label: '編集',
             submenu: [
                 { label: '元に戻す', accelerator: 'CmdOrCtrl+Z', click: () => sendMenuEvent('menu:undo') },
-                { label: 'やり直し', accelerator: 'CmdOrCtrl+Y', click: () => sendMenuEvent('menu:redo') },
+                { label: 'やり直し', accelerator: isMac ? 'Cmd+Shift+Z' : 'CmdOrCtrl+Y', click: () => sendMenuEvent('menu:redo') },
                 { type: 'separator' },
                 { label: '切り取り', role: 'cut' },
                 { label: 'コピー', role: 'copy' },
@@ -1698,6 +1916,597 @@ ipcMain.handle('chat:saveHistory', async (event, history) => {
     }
 });
 
+// --- ユーザー環境設定 (.env) IPC ---
+ipcMain.handle('env:getSettings', async () => {
+    const parsed = loadUserEnvSync();
+    return {
+        envFilePath: USER_ENV_FILE,
+        ollamaApiUrl: parsed.OLLAMA_API_URL || process.env.OLLAMA_API_URL || 'http://localhost:11434',
+        tavilyApiKey: parsed.TAVILY_API_KEY || process.env.TAVILY_API_KEY || '',
+        openWebUiUrl: parsed.OPEN_WEBUI_URL || process.env.OPEN_WEBUI_URL || '',
+        openWebUiApiKey: parsed.OPEN_WEBUI_API_KEY || process.env.OPEN_WEBUI_API_KEY || '',
+    };
+});
+
+ipcMain.handle('env:saveSettings', async (_event, payload = {}) => {
+    const existing = loadUserEnvSync();
+    const next = { ...existing };
+
+    if (typeof payload.ollamaApiUrl === 'string') {
+        next.OLLAMA_API_URL = payload.ollamaApiUrl.trim() || 'http://localhost:11434';
+    }
+    if (typeof payload.tavilyApiKey === 'string') {
+        next.TAVILY_API_KEY = payload.tavilyApiKey.trim();
+    }
+    if (typeof payload.openWebUiUrl === 'string') {
+        next.OPEN_WEBUI_URL = payload.openWebUiUrl.trim();
+    }
+    if (typeof payload.openWebUiApiKey === 'string') {
+        next.OPEN_WEBUI_API_KEY = payload.openWebUiApiKey.trim();
+    }
+
+    await writeFileAtomic(USER_ENV_FILE, serializeDotEnv(next));
+    try {
+        await fs.chmod(USER_ENV_FILE, 0o600);
+    } catch {
+        // ignore
+    }
+
+    // メインプロセス側環境変数にも即時反映（Next.js API 側は AHME_ENV_FILE の mtime で動的反映）
+    for (const [k, v] of Object.entries(next)) {
+        process.env[k] = v;
+    }
+
+    return {
+        success: true,
+        envFilePath: USER_ENV_FILE,
+    };
+});
+
+// --- ハイブリッドアップデータ (GitHub Releases + ローカルビルド) ---
+function sendUpdateStatus(payload) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('updater:status', payload);
+    }
+}
+
+function compareSemver(a, b) {
+    const parse = (v) =>
+        String(v || '0.0.0')
+            .replace(/^v/i, '')
+            .split('-')[0]
+            .split('.')
+            .map((n) => Number.parseInt(n, 10) || 0);
+    const pa = parse(a);
+    const pb = parse(b);
+    const len = Math.max(pa.length, pb.length, 3);
+    for (let i = 0; i < len; i++) {
+        const diff = (pa[i] || 0) - (pb[i] || 0);
+        if (diff !== 0) return diff;
+    }
+    return 0;
+}
+
+function resolveInstallAppPath() {
+    if (process.platform !== 'darwin') return null;
+    if (app.isPackaged) {
+        const match = process.execPath.match(/^(.+?\.app)\/Contents\/MacOS\//);
+        if (match) {
+            const candidate = match[1];
+            const isTranslocated =
+                candidate.includes('/AppTranslocation/') || candidate.startsWith('/Volumes/');
+            if (!isTranslocated) {
+                return candidate;
+            }
+        }
+    }
+    return '/Applications/AHME.app';
+}
+
+function httpsGetJson(url, maxRedirects = 5) {
+    return new Promise((resolve, reject) => {
+        if (!url.startsWith('https://')) {
+            reject(new Error('HTTPS URL のみ許可されています'));
+            return;
+        }
+        const req = https.get(
+            url,
+            {
+                headers: {
+                    'User-Agent': `AHME-Updater/${app.getVersion()}`,
+                    Accept: 'application/vnd.github+json',
+                },
+                timeout: 12000,
+            },
+            (res) => {
+                if (
+                    res.statusCode >= 300 &&
+                    res.statusCode < 400 &&
+                    res.headers.location &&
+                    maxRedirects > 0
+                ) {
+                    res.resume();
+                    resolve(httpsGetJson(res.headers.location, maxRedirects - 1));
+                    return;
+                }
+                let body = '';
+                res.setEncoding('utf8');
+                res.on('data', (chunk) => {
+                    body += chunk;
+                });
+                res.on('end', () => {
+                    resolve({ statusCode: res.statusCode, body });
+                });
+            }
+        );
+        req.on('error', reject);
+        req.on('timeout', () => {
+            req.destroy(new Error('GitHub API への接続がタイムアウトしました'));
+        });
+    });
+}
+
+function httpsDownloadFile(url, destPath, onProgress, maxRedirects = 5) {
+    return new Promise((resolve, reject) => {
+        if (!url.startsWith('https://')) {
+            reject(new Error('HTTPS URL のみ許可されています'));
+            return;
+        }
+        const req = https.get(
+            url,
+            {
+                headers: {
+                    'User-Agent': `AHME-Updater/${app.getVersion()}`,
+                    Accept: 'application/octet-stream',
+                },
+                timeout: 60000,
+            },
+            (res) => {
+                if (
+                    res.statusCode >= 300 &&
+                    res.statusCode < 400 &&
+                    res.headers.location &&
+                    maxRedirects > 0
+                ) {
+                    res.resume();
+                    resolve(httpsDownloadFile(res.headers.location, destPath, onProgress, maxRedirects - 1));
+                    return;
+                }
+                if (res.statusCode !== 200) {
+                    res.resume();
+                    reject(new Error(`ダウンロードに失敗しました (HTTP ${res.statusCode})`));
+                    return;
+                }
+
+                const totalBytes = Number(res.headers['content-length'] || 0);
+                let receivedBytes = 0;
+                const fileStream = fsSync.createWriteStream(destPath);
+
+                res.on('data', (chunk) => {
+                    receivedBytes += chunk.length;
+                    if (typeof onProgress === 'function') {
+                        onProgress(receivedBytes, totalBytes);
+                    }
+                });
+
+                res.pipe(fileStream);
+                fileStream.on('finish', () => {
+                    fileStream.close(() => resolve());
+                });
+                fileStream.on('error', (err) => {
+                    fsSync.rmSync(destPath, { force: true });
+                    reject(err);
+                });
+            }
+        );
+        req.on('error', reject);
+        req.on('timeout', () => {
+            req.destroy(new Error('ダウンロードがタイムアウトしました'));
+        });
+    });
+}
+
+async function computeFileSha256(filePath) {
+    return new Promise((resolve, reject) => {
+        const hash = crypto.createHash('sha256');
+        const stream = fsSync.createReadStream(filePath);
+        stream.on('data', (chunk) => hash.update(chunk));
+        stream.on('end', () => resolve(hash.digest('hex').toLowerCase()));
+        stream.on('error', reject);
+    });
+}
+
+function selectMacZipAsset(assets, targetArch) {
+    if (!Array.isArray(assets)) return null;
+    const archTokens = targetArch === 'arm64' ? ['arm64', 'aarch64'] : ['x64', 'x86_64', 'intel'];
+    const zipAssets = assets.filter(
+        (a) =>
+            a &&
+            typeof a.name === 'string' &&
+            a.name.toLowerCase().endsWith('.zip') &&
+            !a.name.toLowerCase().includes('blockmap')
+    );
+
+    const exact = zipAssets.find((a) => {
+        const lower = a.name.toLowerCase();
+        return archTokens.some((tok) => lower.includes(tok));
+    });
+    if (exact) return exact;
+
+    const universal = zipAssets.find((a) => a.name.toLowerCase().includes('universal'));
+    return universal || null;
+}
+
+ipcMain.handle('updater:getInfo', async () => {
+    const repoPath = resolveKnownRepoPath();
+    const hasLocalUpdateScript = Boolean(
+        repoPath && fsSync.existsSync(path.join(repoPath, 'scripts', 'update-mac.sh'))
+    );
+    return {
+        version: app.getVersion(),
+        platform: process.platform,
+        arch: process.arch,
+        isPackaged: app.isPackaged,
+        githubRepo: GITHUB_REPO,
+        installAppPath: resolveInstallAppPath(),
+        repoPath,
+        hasLocalUpdateScript,
+    };
+});
+
+ipcMain.handle('updater:setRepoPath', async (_event, repoPath) => {
+    const trimmed = typeof repoPath === 'string' ? repoPath.trim() : '';
+    if (trimmed) {
+        const scriptPath = path.join(trimmed, 'scripts', 'update-mac.sh');
+        if (!fsSync.existsSync(scriptPath)) {
+            return {
+                success: false,
+                error: `指定フォルダに scripts/update-mac.sh が見つかりません: ${trimmed}`,
+            };
+        }
+    }
+    const current = readUpdaterConfigSync();
+    await writeFileAtomic(
+        UPDATER_CONFIG_FILE,
+        JSON.stringify({ ...current, repoPath: trimmed || null }, null, 2)
+    );
+    return {
+        success: true,
+        repoPath: trimmed || null,
+        hasLocalUpdateScript: Boolean(trimmed),
+    };
+});
+
+ipcMain.handle('updater:browseRepoPath', async (event) => {
+    const { canceled, filePaths } = await dialog.showOpenDialog(getParentWindow(event), {
+        title: 'AHME ローカルリポジトリフォルダを選択',
+        defaultPath: resolveKnownRepoPath() || os.homedir(),
+        properties: ['openDirectory'],
+    });
+    if (canceled || !filePaths || filePaths.length === 0) return null;
+    return filePaths[0];
+});
+
+ipcMain.handle('updater:checkGithub', async () => {
+    const currentVersion = app.getVersion();
+    try {
+        const res = await httpsGetJson(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`);
+        if (res.statusCode === 404) {
+            return {
+                success: true,
+                hasRelease: false,
+                hasUpdate: false,
+                currentVersion,
+                message: 'まだ GitHub Release が公開されていません。ローカルビルド更新またはタグ作成でリリースを公開できます。',
+            };
+        }
+        if (res.statusCode !== 200) {
+            return {
+                success: false,
+                currentVersion,
+                error: `GitHub API エラー (HTTP ${res.statusCode})`,
+            };
+        }
+
+        const release = JSON.parse(res.body);
+        const latestTag = String(release.tag_name || '').trim();
+        const latestVersion = latestTag.replace(/^v/i, '');
+        const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
+        const zipAsset = selectMacZipAsset(release.assets, process.arch);
+        const checksumAsset = Array.isArray(release.assets)
+            ? release.assets.find((a) => a && a.name === 'SHA256SUMS.txt')
+            : null;
+
+        return {
+            success: true,
+            hasRelease: true,
+            hasUpdate,
+            currentVersion,
+            latestVersion,
+            latestTag,
+            publishedAt: release.published_at || null,
+            releaseUrl: release.html_url || `https://github.com/${GITHUB_REPO}/releases`,
+            releaseNotes: typeof release.body === 'string' ? release.body : '',
+            asset: zipAsset
+                ? {
+                      name: zipAsset.name,
+                      downloadUrl: zipAsset.browser_download_url,
+                      size: zipAsset.size || 0,
+                  }
+                : null,
+            checksumUrl: checksumAsset ? checksumAsset.browser_download_url : null,
+        };
+    } catch (error) {
+        return {
+            success: false,
+            currentVersion,
+            error: error?.message || String(error),
+        };
+    }
+});
+
+ipcMain.handle('updater:installFromGithub', async (_event, payload = {}) => {
+    if (process.platform !== 'darwin') {
+        return { success: false, error: 'GitHub 1クリックアップデートは macOS 専用です。' };
+    }
+    if (isUpdateInProgress) {
+        return { success: false, error: '別のアップデート処理が実行中です。' };
+    }
+
+    const downloadUrl = payload.downloadUrl;
+    const assetName = payload.assetName || `AHME-${process.arch}.zip`;
+    const checksumUrl = payload.checksumUrl || null;
+    if (!downloadUrl || typeof downloadUrl !== 'string' || !downloadUrl.startsWith('https://')) {
+        return { success: false, error: '有効なダウンロード URL が指定されていません。' };
+    }
+
+    isUpdateInProgress = true;
+    const workDir = fsSync.mkdtempSync(path.join(os.tmpdir(), 'ahme-gh-update-'));
+    const zipPath = path.join(workDir, path.basename(assetName));
+    const installTarget = resolveInstallAppPath() || '/Applications/AHME.app';
+
+    try {
+        sendUpdateStatus({
+            mode: 'github',
+            phase: 'downloading',
+            progress: 0,
+            message: `${assetName} をダウンロードしています...`,
+        });
+
+        let lastEmit = 0;
+        await httpsDownloadFile(downloadUrl, zipPath, (received, total) => {
+            const now = Date.now();
+            if (now - lastEmit < 200 && received !== total) return;
+            lastEmit = now;
+            const pct = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : null;
+            sendUpdateStatus({
+                mode: 'github',
+                phase: 'downloading',
+                progress: pct,
+                message:
+                    pct !== null
+                        ? `ダウンロード中... ${pct}% (${(received / 1048576).toFixed(1)} MB / ${(total / 1048576).toFixed(1)} MB)`
+                        : `ダウンロード中... ${(received / 1048576).toFixed(1)} MB`,
+            });
+        });
+
+        if (checksumUrl && typeof checksumUrl === 'string' && checksumUrl.startsWith('https://')) {
+            sendUpdateStatus({
+                mode: 'github',
+                phase: 'verifying',
+                progress: 100,
+                message: 'SHA-256 チェックサムを検証しています...',
+            });
+            const sumsPath = path.join(workDir, 'SHA256SUMS.txt');
+            await httpsDownloadFile(checksumUrl, sumsPath);
+            const sumsContent = await fs.readFile(sumsPath, 'utf8');
+            const expectedLine = sumsContent
+                .split(/\r?\n/)
+                .find((line) => line.trim().endsWith(` ${path.basename(assetName)}`) || line.trim().endsWith(`*${path.basename(assetName)}`));
+            if (expectedLine) {
+                const expectedHash = expectedLine.trim().split(/\s+/)[0].toLowerCase();
+                const actualHash = await computeFileSha256(zipPath);
+                if (expectedHash !== actualHash) {
+                    throw new Error('ダウンロードファイルの SHA-256 チェックサムが一致しませんでした。');
+                }
+            }
+        }
+
+        // AHME 終了後に差し替え＆再起動を実行する切り離しシェルスクリプトを生成
+        const helperScriptPath = path.join(workDir, 'apply-update.sh');
+        const logPath = path.join(app.getPath('userData'), 'mac-updater.log');
+        const helperScript = `#!/bin/bash
+set -euo pipefail
+PARENT_PID="$1"
+ZIP_PATH="$2"
+WORK_DIR="$3"
+TARGET_APP="$4"
+LOG_FILE="$5"
+
+exec >> "$LOG_FILE" 2>&1
+echo "=== AHME GitHub Update Apply ($(date)) ==="
+
+for _ in $(seq 1 60); do
+  if ! kill -0 "$PARENT_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.5
+done
+
+EXTRACT_DIR="$WORK_DIR/extracted"
+mkdir -p "$EXTRACT_DIR"
+ditto -x -k "$ZIP_PATH" "$EXTRACT_DIR"
+
+NEW_APP="$(find "$EXTRACT_DIR" -maxdepth 3 -name 'AHME.app' -type d | head -n 1)"
+if [ -z "$NEW_APP" ] || [ ! -d "$NEW_APP" ]; then
+  echo "[ERROR] AHME.app がアーカイブ内に見つかりませんでした"
+  rm -rf "$WORK_DIR"
+  exit 1
+fi
+
+xattr -dr com.apple.quarantine "$NEW_APP" 2>/dev/null || true
+codesign --force --deep --sign - "$NEW_APP" 2>/dev/null || true
+
+TARGET_DIR="$(dirname "$TARGET_APP")"
+mkdir -p "$TARGET_DIR"
+BACKUP_APP="\${TARGET_APP}.backup.\$\$"
+
+if [ -d "$TARGET_APP" ]; then
+  mv "$TARGET_APP" "$BACKUP_APP"
+fi
+
+if ! mv "$NEW_APP" "$TARGET_APP"; then
+  echo "[ERROR] 配置に失敗したためロールバックします"
+  if [ -d "$BACKUP_APP" ]; then
+    mv "$BACKUP_APP" "$TARGET_APP" || true
+  fi
+  rm -rf "$WORK_DIR"
+  exit 1
+fi
+
+rm -rf "$BACKUP_APP" "$WORK_DIR"
+echo "[OK] $TARGET_APP を更新しました。再起動します。"
+open -n "$TARGET_APP"
+`;
+        await fs.writeFile(helperScriptPath, helperScript, { encoding: 'utf8', mode: 0o700 });
+
+        sendUpdateStatus({
+            mode: 'github',
+            phase: 'restarting',
+            progress: 100,
+            message: 'AHME を終了して最新版へ差し替え・再起動します...',
+        });
+
+        const helper = spawn(
+            '/bin/bash',
+            [helperScriptPath, String(process.pid), zipPath, workDir, installTarget, logPath],
+            {
+                detached: true,
+                stdio: 'ignore',
+            }
+        );
+        helper.unref();
+
+        setTimeout(() => {
+            app.quit();
+        }, 450);
+
+        return { success: true, restarting: true };
+    } catch (error) {
+        fsSync.rmSync(workDir, { recursive: true, force: true });
+        isUpdateInProgress = false;
+        const message = error?.message || String(error);
+        sendUpdateStatus({
+            mode: 'github',
+            phase: 'error',
+            message,
+        });
+        return { success: false, error: message };
+    }
+});
+
+ipcMain.handle('updater:runLocalBuild', async (_event, payload = {}) => {
+    if (process.platform !== 'darwin') {
+        return { success: false, error: 'ローカル Mac ビルド更新は macOS 専用です。' };
+    }
+    if (isUpdateInProgress) {
+        return { success: false, error: '別のアップデート処理が実行中です。' };
+    }
+
+    const repoPath =
+        (typeof payload.repoPath === 'string' && payload.repoPath.trim()) || resolveKnownRepoPath();
+    if (!repoPath) {
+        return {
+            success: false,
+            error: 'ローカルリポジトリのパスが未設定です。設定欄で AHME リポジトリを指定してください。',
+        };
+    }
+
+    const scriptPath = path.join(repoPath, 'scripts', 'update-mac.sh');
+    if (!fsSync.existsSync(scriptPath)) {
+        return {
+            success: false,
+            error: `アップデートスクリプトが見つかりません: ${scriptPath}`,
+        };
+    }
+
+    const installTarget = resolveInstallAppPath() || '/Applications/AHME.app';
+    isUpdateInProgress = true;
+    sendUpdateStatus({
+        mode: 'local',
+        phase: 'building',
+        message: 'ローカルリポジトリの更新・ビルドを開始しています...',
+        log: `> bash "${scriptPath}" --from-app ${process.pid}\n`,
+    });
+
+    return new Promise((resolve) => {
+        const child = spawn(
+            '/bin/bash',
+            [scriptPath, '--from-app', String(process.pid), '--target-app', installTarget],
+            {
+                cwd: repoPath,
+                env: {
+                    ...process.env,
+                    HOME: os.homedir(),
+                },
+                stdio: ['ignore', 'pipe', 'pipe'],
+            }
+        );
+
+        let readyToRestart = false;
+        let combinedTail = '';
+
+        const handleChunk = (chunk) => {
+            const text = chunk.toString('utf8');
+            combinedTail = (combinedTail + text).slice(-4000);
+            if (text.includes('AHME_READY_TO_RESTART')) {
+                readyToRestart = true;
+            }
+            sendUpdateStatus({
+                mode: 'local',
+                phase: readyToRestart ? 'restarting' : 'building',
+                message: readyToRestart
+                    ? 'ビルド完了！AHME を終了して差し替え・再起動します...'
+                    : 'ビルドを実行中...',
+                log: text,
+            });
+        };
+
+        child.stdout.on('data', handleChunk);
+        child.stderr.on('data', handleChunk);
+
+        child.on('error', (err) => {
+            isUpdateInProgress = false;
+            const msg = `update-mac.sh の起動に失敗しました: ${err.message}`;
+            sendUpdateStatus({ mode: 'local', phase: 'error', message: msg });
+            resolve({ success: false, error: msg });
+        });
+
+        child.on('close', (code) => {
+            if (code === 0 && readyToRestart) {
+                sendUpdateStatus({
+                    mode: 'local',
+                    phase: 'restarting',
+                    message: '新しい AHME.app を配置して再起動しています...',
+                });
+                setTimeout(() => {
+                    app.quit();
+                }, 450);
+                resolve({ success: true, restarting: true });
+            } else {
+                isUpdateInProgress = false;
+                const msg = `ローカルビルド更新が失敗しました (exit code: ${code})`;
+                sendUpdateStatus({
+                    mode: 'local',
+                    phase: 'error',
+                    message: msg,
+                });
+                resolve({ success: false, error: msg, log: combinedTail });
+            }
+        });
+    });
+});
+
 // --- UI準備完了通知を受け取り、待機中の外部ファイルをすべて送信 ---
 ipcMain.on('ui-ready', async (event) => {
     isRendererReady = true;
@@ -1735,6 +2544,17 @@ if (!gotTheLock) {
     // UNIX ソケット IPC と監視付き Next.js サーバーの起動を先行開始する
     startIpcServer();
     void ensureNextServerRunning();
+
+    // macOS Finder「このアプリケーションで開く」・Dock へのファイルドロップ対応
+    app.on('open-file', async (event, filePath) => {
+        event.preventDefault();
+        const files = extractFilePaths([], process.cwd(), null, { filepath: filePath });
+        if (files.length === 0) return;
+        if (mainWindow && !mainWindow.isDestroyed()) {
+            focusMainWindow();
+        }
+        await enqueueOrSendFiles(files);
+    });
 
     app.on('second-instance', async (_event, commandLine, workingDirectory, receivedData) => {
         focusMainWindow();

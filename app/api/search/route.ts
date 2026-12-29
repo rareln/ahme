@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getRuntimeEnv } from "@/lib/runtimeEnv";
 
 export const runtime = "nodejs";
 
@@ -7,8 +8,6 @@ export const runtime = "nodejs";
  * Tavily Search API を使ってWeb検索を実行し、上位3件の要約を返す。
  * 3秒タイムアウト: 時間内に結果が返らなければ skipped: true を返す。
  */
-
-const TAVILY_API_KEY = process.env.TAVILY_API_KEY;
 
 interface TavilyResultItem {
     title?: string;
@@ -22,7 +21,8 @@ function getErrorMessage(error: unknown): string {
 }
 
 export async function POST(req: NextRequest) {
-    if (!TAVILY_API_KEY) {
+    const tavilyApiKey = getRuntimeEnv("TAVILY_API_KEY");
+    if (!tavilyApiKey) {
         return NextResponse.json(
             { results: [], skipped: true, reason: "TAVILY_API_KEY が未設定です" },
             { status: 200 }
@@ -50,7 +50,7 @@ export async function POST(req: NextRequest) {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
-                    api_key: TAVILY_API_KEY,
+                    api_key: tavilyApiKey,
                     query: query.trim(),
                     search_depth: "basic",
                     max_results: 3,
