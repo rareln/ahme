@@ -2,7 +2,7 @@
   "name": "ahme",
   "version": "0.1.1",
   "author": "raregroove <raregroovewjaz@gmail.com>", 
-  "description": "",
+  "description": "AI Hybrid Minimal Editor (Electron + Next.js)",
   "main": "main.js",
   "scripts": {
     "prepare-monaco": "node -e \"const fs=require('fs'),p=require('path');const src=p.join('node_modules','monaco-editor','min','vs'),dst=p.join('public','monaco','vs');if(fs.existsSync(src)){fs.rmSync(dst,{recursive:true,force:true});fs.cpSync(src,dst,{recursive:true});}\"",
@@ -16,10 +16,10 @@
     "electron": "electron . --no-sandbox",
     "dev:all": "concurrently --kill-others \"npm run dev\" \"wait-on http://localhost:3002 && npm run electron\"",
     "start:all": "electron . --no-sandbox",
-    "dist:mac": "npm run build:standalone && electron-builder --mac dir",
-    "dist:mac:x64": "npm run build:standalone && electron-builder --mac dmg zip --x64",
-    "dist:mac:arm64": "npm run build:standalone && electron-builder --mac dmg zip --arm64",
-    "dist:mac:release": "npm run build:standalone && electron-builder --mac dmg zip --x64 --arm64",
+    "dist:mac": "npm run build:standalone && electron-builder --mac dir --publish never",
+    "dist:mac:x64": "npm run build:standalone && electron-builder --mac dmg zip --x64 --publish never",
+    "dist:mac:arm64": "npm run build:standalone && electron-builder --mac dmg zip --arm64 --publish never",
+    "dist:mac:release": "npm run build:standalone && electron-builder --mac dmg zip --x64 --arm64 --publish never",
     "update:mac": "bash scripts/update-mac.sh"
   },
   "build": {

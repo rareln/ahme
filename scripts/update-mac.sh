@@ -157,7 +157,7 @@ echo "==> Next.js standalone 本番ビルドを実行しています..."
 AHME_BUILD_ARCH="$BUILD_ARCH" npm run build:standalone
 
 echo "==> AHME.app (${BUILD_ARCH}) をパッケージングしています..."
-CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac dir "$BUILDER_ARCH_FLAG"
+CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac dir "$BUILDER_ARCH_FLAG" --publish never
 
 BUILT_APP=""
 for candidate in \
