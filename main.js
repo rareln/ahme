@@ -17,7 +17,7 @@ process.stderr?.on('error', () => {});
 
 const GITHUB_REPO = 'rareln/ahme';
 const SERVER_PORT = Number(process.env.AHME_PORT || 3002);
-const SERVER_HOST = 'localhost';
+const SERVER_HOST = '127.0.0.1';
 const SERVER_URL = `http://${SERVER_HOST}:${SERVER_PORT}`;
 
 const UID = typeof process.getuid === 'function' ? process.getuid() : 'user';
@@ -631,7 +631,15 @@ async function loadAppWithRetry(win, maxAttempts = 5) {
             if (attempt < maxAttempts) {
                 await new Promise((r) => setTimeout(r, 500));
             } else if (!win.isDestroyed()) {
-                const errHtml = `<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8" /><title>AHME - 起動エラー</title><style>body{background:#111827;color:#f87171;font-family:sans-serif;padding:40px;}</style></head><body><h2>AHME の読み込みに失敗しました</h2><p>ローカルサーバー (${SERVER_URL}) に接続できませんでした。</p><pre>${escapeHtml(err?.message || String(err))}</pre></body></html>`;
+                let logTail = '';
+                try {
+                    if (fsSync.existsSync(NEXT_LOG_FILE)) {
+                        logTail = fsSync.readFileSync(NEXT_LOG_FILE, 'utf8').slice(-2000);
+                    }
+                } catch {
+                    // ignore
+                }
+                const errHtml = `<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8" /><title>AHME - 起動エラー</title><style>body{background:#111827;color:#f87171;font-family:sans-serif;padding:40px;}pre{background:#1f2937;color:#e5e7eb;padding:12px;border-radius:6px;overflow:auto;font-size:12px;}</style></head><body><h2>AHME の読み込みに失敗しました</h2><p>ローカルサーバー (${SERVER_URL}) に接続できませんでした。</p><pre>${escapeHtml(err?.message || String(err))}</pre>${logTail ? `<p>サーバーログ (${escapeHtml(NEXT_LOG_FILE)}):</p><pre>${escapeHtml(logTail)}</pre>` : ''}</body></html>`;
                 win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(errHtml)}`).catch(() => {});
             }
         }

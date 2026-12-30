@@ -43,3 +43,16 @@
 | 内蔵 Node 起動テスト（通常 `next` モード・外部 `node` なし環境） | PASS | 既存の非パッケージ起動（Ubuntu 等）でも `/` (200) と正常終了を確認 |
 
 > **注記**: 本検証は Ubuntu 環境上で実施したため、`electron-builder --mac` の最終 `.app` / `.dmg` パッケージ生成と `/Applications/AHME.app` への実配置・自動再起動は macOS 実機または GitHub Actions (`release-mac.yml`) にて最終動作確認してください。
+
+---
+
+## v0.1.2 追加修正（macOS 実機起動テストでの発見事項）
+
+1. **`electron-builder` の `extraResources` における `node_modules` 除外仕様への対応**:
+   - `electron-builder` の内部フィルタ（`filter.js`）は `extraResources` の `from` 直下にある `relative === "node_modules"` を無条件除外する仕様のため、パッケージ済み `standalone/` 内に `node_modules` が含まれず Next.js サーバーが起動不可（`ERR_CONNECTION_REFUSED`）となっていた。
+   - `package.json` の `extraResources` に `{ "from": "build/standalone/node_modules", "to": "standalone/node_modules", "filter": ["**/*"] }` を明示追加し、パッケージ済みバイナリ（`dist/linux-unpacked/ahme` + `ELECTRON_RUN_AS_NODE=1` + 外部 `node` なし環境）から `GET / -> 200` を実測確認した。
+2. **接続ホストの `127.0.0.1` 統一 & エラー画面へのサーバーログ表示**:
+   - `main.js` の接続先を `http://127.0.0.1:3002` に統一（macOS での `localhost` IPv6 `::1` 解決による接続拒否を防止）し、万一の起動失敗時は `next-server.log` の末尾をエラー画面へ表示するよう改善した。
+3. **CI ビルドの安定化**:
+   - `electron-builder` に `--publish never` を明示指定し、`.github/workflows/release-mac.yml` を `macos-15-intel` 単一ジョブでの `--x64 --arm64` 同時ビルド構成へ最適化。
+

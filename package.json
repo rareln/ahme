@@ -1,6 +1,6 @@
 {
   "name": "ahme",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "author": "raregroove <raregroovewjaz@gmail.com>", 
   "description": "AI Hybrid Minimal Editor (Electron + Next.js)",
   "main": "main.js",
@@ -45,6 +45,13 @@
       {
         "from": "build/standalone",
         "to": "standalone",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "build/standalone/node_modules",
+        "to": "standalone/node_modules",
         "filter": [
           "**/*"
         ]
