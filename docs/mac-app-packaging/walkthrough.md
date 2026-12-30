@@ -56,3 +56,11 @@
 3. **CI ビルドの安定化**:
    - `electron-builder` に `--publish never` を明示指定し、`.github/workflows/release-mac.yml` を `macos-15-intel` 単一ジョブでの `--x64 --arm64` 同時ビルド構成へ最適化。
 
+---
+
+## v0.1.3 追加修正（macOS Dock `exec` アイコン常駐問題の根本解消）
+
+- **原因**: macOS で `AHME.app/Contents/MacOS/AHME`（`process.execPath`）に `ELECTRON_RUN_AS_NODE=1` を付けて `spawn` すると、LaunchServices が `LSUIElement` のない GUI アプリの起動と認識し、ウィンドウを持たない Next.js サーバープロセスに対して Dock 上に黒い `exec` アイコンが表示され続けていた。
+- **対策**: パッケージ済み standalone 起動時は Electron 公式の `utilityProcess.fork()`（macOS では `LSUIElement=true` のバックグラウンドヘルパー `AHME Helper.app` として起動）で `standalone/server.js` を直接実行するように変更。これにより外部 `node` 非依存を維持したまま Dock の `exec` アイコン表示を完全に解消した。
+
+

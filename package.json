@@ -1,6 +1,6 @@
 {
   "name": "ahme",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "author": "raregroove <raregroovewjaz@gmail.com>", 
   "description": "AI Hybrid Minimal Editor (Electron + Next.js)",
   "main": "main.js",

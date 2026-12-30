@@ -1,6 +1,6 @@
 process.env['ELECTRON_DISABLE_SECURITY_WARNINGS'] = 'true';
 
-const { app, BrowserWindow, ipcMain, dialog, Menu, shell, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, shell, screen, utilityProcess } = require('electron');
 const path = require('path');
 const os = require('os');
 const net = require('net');
@@ -33,6 +33,8 @@ let mainWindow = null;
 let isRendererReady = false;
 let pendingOpenFiles = [];
 let nextServerProcess = null;
+let nextServerIsUtility = false;
+let nextServerLogStream = null;
 let nextServerPromise = null;
 let ipcServer = null;
 let isShuttingDown = false;
@@ -312,10 +314,31 @@ async function waitForServer(maxWaitMs = 20000, intervalMs = 120) {
     return false;
 }
 
+function closeNextLogStream() {
+    if (nextServerLogStream) {
+        try { nextServerLogStream.end(); } catch { /* ignore */ }
+        nextServerLogStream = null;
+    }
+}
+
 function stopNextServer() {
-    if (!nextServerProcess || nextServerProcess.killed) return;
+    if (!nextServerProcess) return;
     const proc = nextServerProcess;
+    const isUtility = nextServerIsUtility;
     nextServerProcess = null;
+    nextServerIsUtility = false;
+    closeNextLogStream();
+
+    if (isUtility) {
+        try {
+            proc.kill();
+        } catch {
+            // ignore
+        }
+        return;
+    }
+
+    if (proc.killed) return;
     try {
         proc.kill('SIGTERM');
     } catch {
@@ -332,7 +355,7 @@ function stopNextServer() {
     }, 2000).unref();
 }
 
-function openNextLogFd() {
+function prepareNextLogFile() {
     try {
         fsSync.mkdirSync(path.dirname(NEXT_LOG_FILE), { recursive: true });
         if (fsSync.existsSync(NEXT_LOG_FILE)) {
@@ -341,6 +364,15 @@ function openNextLogFd() {
                 fsSync.renameSync(NEXT_LOG_FILE, `${NEXT_LOG_FILE}.old`);
             }
         }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function openNextLogFd() {
+    if (!prepareNextLogFile()) return null;
+    try {
         return fsSync.openSync(NEXT_LOG_FILE, 'a');
     } catch {
         return null;
@@ -357,6 +389,85 @@ async function ensureNextServerRunning() {
             return true;
         }
 
+        const standaloneDir = getStandaloneDir();
+        const standaloneServer = standaloneDir ? path.join(standaloneDir, 'server.js') : null;
+        const useStandalone = Boolean(standaloneServer && fsSync.existsSync(standaloneServer));
+
+        // userData/.env の内容とファイルパスを子プロセスへ引き渡す
+        const userEnv = loadUserEnvSync();
+        const explicitNode = process.env.AHME_NODE_BIN;
+
+        // パッケージ済み standalone は Electron 公式の utilityProcess.fork() で起動する。
+        // ・外部 node 不要（内蔵 Node.js 実行）
+        // ・macOS では LSUIElement 付きの Helper.app として起動されるため、Dock に exec アイコンが出ない
+        // ・親 Electron プロセス終了時に自動終了する
+        if (useStandalone && !explicitNode && utilityProcess && typeof utilityProcess.fork === 'function') {
+            if (!app.isReady()) {
+                await app.whenReady();
+            }
+
+            const env = {
+                ...process.env,
+                ...userEnv,
+                AHME_ENV_FILE: USER_ENV_FILE,
+                NODE_ENV: 'production',
+                PORT: String(SERVER_PORT),
+                HOSTNAME: '127.0.0.1',
+            };
+            delete env.ELECTRON_RUN_AS_NODE;
+
+            closeNextLogStream();
+            if (prepareNextLogFile()) {
+                try {
+                    nextServerLogStream = fsSync.createWriteStream(NEXT_LOG_FILE, { flags: 'a' });
+                    nextServerLogStream.on('error', () => {});
+                } catch {
+                    nextServerLogStream = null;
+                }
+            }
+
+            const proc = utilityProcess.fork(standaloneServer, [], {
+                cwd: standaloneDir,
+                env,
+                serviceName: 'AHME Next Server',
+                stdio: 'pipe',
+            });
+
+            nextServerProcess = proc;
+            nextServerIsUtility = true;
+
+            const writeLog = (chunk) => {
+                if (nextServerLogStream) {
+                    try { nextServerLogStream.write(chunk); } catch { /* ignore */ }
+                }
+            };
+            proc.stdout?.on('data', writeLog);
+            proc.stderr?.on('data', writeLog);
+
+            proc.on('error', (type, location, report) => {
+                const msg = `[AHME] utilityProcess fatal error: type=${type} location=${location}\n${report || ''}\n`;
+                console.error(msg);
+                writeLog(msg);
+            });
+
+            proc.on('exit', (code) => {
+                console.log(`[AHME] next-server utilityProcess exited (code=${code})`);
+                if (nextServerProcess === proc) {
+                    nextServerProcess = null;
+                    nextServerIsUtility = false;
+                    nextServerPromise = null;
+                    closeNextLogStream();
+                }
+            });
+
+            const ready = await waitForServer(25000, 100);
+            if (!ready) {
+                nextServerPromise = null;
+            }
+            return ready;
+        }
+
+        // 非パッケージ（開発・Linux start-ahme.sh 等）または明示的 AHME_NODE_BIN 指定時
         const unpackedRunner = app.isPackaged
             ? path.join(process.resourcesPath, 'app.asar.unpacked', 'scripts', 'next-server-runner.js')
             : null;
@@ -370,23 +481,15 @@ async function ensureNextServerRunning() {
             return false;
         }
 
-        const standaloneDir = getStandaloneDir();
-        const useStandalone = Boolean(
-            standaloneDir && fsSync.existsSync(path.join(standaloneDir, 'server.js'))
-        );
         const serverBaseDir = useStandalone ? standaloneDir : __dirname;
         const runnerMode = useStandalone ? 'standalone' : 'next';
 
-        // userData/.env の内容とファイルパスを子プロセスへ引き渡す
-        const userEnv = loadUserEnvSync();
         const env = {
             ...process.env,
             ...userEnv,
             AHME_ENV_FILE: USER_ENV_FILE,
         };
 
-        // 外部の node に依存せず Electron 内蔵 Node.js で起動（macOS Dock 起動時の ENOENT を根絶）
-        const explicitNode = process.env.AHME_NODE_BIN;
         const nodeExec = explicitNode || process.execPath;
         if (!explicitNode) {
             env.ELECTRON_RUN_AS_NODE = '1';
@@ -407,6 +510,7 @@ async function ensureNextServerRunning() {
                     stdio: logFd !== null ? ['ignore', logFd, logFd] : 'ignore',
                 }
             );
+            nextServerIsUtility = false;
         } finally {
             if (logFd !== null) {
                 try { fsSync.closeSync(logFd); } catch { /* ignore */ }
@@ -416,12 +520,14 @@ async function ensureNextServerRunning() {
         nextServerProcess.on('error', (err) => {
             console.error('[AHME] Failed to spawn next-server runner:', err);
             nextServerProcess = null;
+            nextServerIsUtility = false;
             nextServerPromise = null;
         });
 
         nextServerProcess.on('exit', (code, signal) => {
             console.log(`[AHME] next-server runner exited (code=${code}, signal=${signal})`);
             nextServerProcess = null;
+            nextServerIsUtility = false;
             nextServerPromise = null;
         });
 
@@ -2548,10 +2654,12 @@ if (!gotTheLock) {
     // 既存インスタンスへファイル情報を渡した直後に正常終了（exit code 0）
     app.exit(0);
 } else {
-    // Chromium が LevelDB/GPUCache 等の FD を開く前（app.whenReady より前）に
-    // UNIX ソケット IPC と監視付き Next.js サーバーの起動を先行開始する
+    // 非パッケージ（開発・Linux 等）は app.whenReady 前に先行起動。
+    // パッケージ版は utilityProcess.fork() を使うため app.whenReady() 直後に起動する。
     startIpcServer();
-    void ensureNextServerRunning();
+    if (!app.isPackaged) {
+        void ensureNextServerRunning();
+    }
 
     // macOS Finder「このアプリケーションで開く」・Dock へのファイルドロップ対応
     app.on('open-file', async (event, filePath) => {
@@ -2573,6 +2681,8 @@ if (!gotTheLock) {
     });
 
     app.whenReady().then(async () => {
+        void ensureNextServerRunning();
+
         if (initialLaunchFiles.length > 0) {
             pendingOpenFiles.push(...initialLaunchFiles);
         }
